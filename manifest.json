@@ -1,0 +1,10 @@
+{
+  "id": "showcase",
+  "name": "演示工作室",
+  "nameEn": "Showcase",
+  "description": "用 Forsion 原生组件和演示数据制作宣传图。",
+  "descriptionEn": "Make product graphics from demo data and native Forsion components.",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "main": "main.js"
+}

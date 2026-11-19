@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
+import { COMPONENTS, FORMATS, deckFilename, validateDeck } from '../src/shared/deck.mjs';
+import { createPlugin } from '../tangu-plugins/showcase-engine/src/index.mjs';
+
+const FORMAT = '3:4';
+const FIXTURE_ID = 'example';
+const PAGE = 'intro';
+const WORK = 'Plugins/Showcase 演示';
+const CONTEXT = { execMode: 'host', userId: 'local-test', client: 'desktop/2.14.3', runOrigin: 'local', cwd: '/not-the-vault' };
+const invokeRender = { id: FIXTURE_ID, pageId: PAGE };
+const part = (f) => JSON.parse(f.match(/```json\n([^\n]*)\n```$/u)?.[1]);
+
+function deck({ title = 'Demo', format = FORMAT, component, id = FIXTURE_ID } = {}) {
+  const [w, h] = FORMATS[format];
+  const data = component ? { note: { kind: 'markdown', en: '# Example', zh: '# 演示' } } : {};
+  const blocks = [{ id: 'bg', kind: 'background', style: 'paper', box: [0, 0, w, h] }];
+  if (component) blocks.push({ id: 'native', kind: 'native', component, data: 'note', box: [20, 20, w - 40, h - 40] });
+  return validateDeck({ version: 1, id, title: { en: title, zh: '示例' }, data, pages: [{ id: PAGE, format, theme: 'light', locale: 'en', blocks }] });
+}
+
+function harness(t, options) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-engine-test-')));
+  const vault = fs.mkdirSync(path.join(tmp, 'vault'), { recursive: true });
+  assert.ok(vault);
+  const plugin = createPlugin(options);
+  const routes = new Map();
+  let meta;
+  let enabled = true;
+  plugin.activate({
+    sdk: { pluginStore: { isPluginEnabledSync: (id) => enabled && id === 'showcase-engine' } },
+    registerPlugin(value) { meta = value; },
+    registerScopedRoutes(mount) { mount({ post: (p, fn) => routes.set(p, fn) }); },
+  });
+  t.after(() => { plugin.deactivate(); fs.rmSync(tmp, { recursive: true, force: true }); });
+  function post(route, body, options = {}) {
+    let status = 200;
+    let payload;
+    const response = { status(value) { status = value; return this; }, json(value) { payload = value; return this; } };
+    routes.get(route)({ body, user: { userId: CONTEXT.userId }, is: (value) => value === 'application/json', ...options }, response);
+    return { status, payload };
+  }
+  const root = path.join(tmp, 'vault');
+  const registration = { root, workFolder: WORK, workPath: path.join(root, WORK), workerId: 'worker-1', components: [] };
+  function poll(changes = {}, req) { return post('/poll', { ...registration, ...changes }, req); }
+  function finish(job, changes = {}, req) {
+    return post('/finish', { workerId: registration.workerId, id: job.id, lease: job.lease, root, workFolder: WORK, ok: true, ...changes }, req);
+  }
+  const tool = (name) => meta.toolProvider.tools().find((tool) => tool.name === `showcase_${name}`);
+  const raw = (name, args = {}, context = {}) => tool(name).execute(args, { ...CONTEXT, ...context });
+  const run = async (...args) => part(await raw(...args));
+  const save = (data = deck(), expectedRevision = null) => run('save_deck', { deck: data, expectedRevision });
+  function writeOutput(job, bytes) {
+    const p = path.join(root, job.output);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, bytes);
+  }
+  return { tmp, root, registration, plugin, meta, routes, tool, raw, run, save, poll, finish, writeOutput, disable() { enabled = false; } };
+}
+
+function png(width, height) {
+  const chunk = (type, data) => {
+    const result = Buffer.alloc(12 + data.length);
+    result.writeUInt32BE(data.length, 0);
+    result.write(type, 4, 4, 'ascii');
+    data.copy(result, 8);
+    result.writeUInt32BE(crc32(result.subarray(4, 8 + data.length)), 8 + data.length);
+    return result;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; // 8-bit grayscale, no interlace
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.alloc((width + 1) * height))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+async function seed(h, savedDeck = deck()) {
+  assert.deepEqual(h.poll(), { status: 200, payload: { job: null } });
+  assert.equal((await h.save(savedDeck)).ok, true);
+}
+
+function start(h, args = invokeRender, context) {
+  const result = h.run('render_png', args, context);
+  const { status, payload } = h.poll();
+  assert.equal(status, 200);
+  assert.ok(payload.job, 'poll claims a queued job');
+  return { job: payload.job, result };
+}
+
+test('registration uses scoped POST routes and plugin/local-run gates', async (t) => {
+  const h = harness(t);
+  assert.equal(h.meta.id, 'showcase-engine');
+  assert.deepEqual([...h.routes.keys()], ['/poll', '/finish']);
+  assert.deepEqual(h.meta.toolProvider.tools().map(({ name }) => name), ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png'].map((name) => `showcase_${name}`));
+  assert.equal(h.tool('save_deck').capabilities.approval, 'command');
+  for (const context of [{ execMode: 'sandbox' }, { remote: {} }, { client: 'web/1' }, { runOrigin: 'unattended' }]) {
+    assert.equal(h.tool('list_decks').isEnabledFor({}, { ...CONTEXT, ...context }), false);
+    assert.equal((await h.run('list_decks', {}, context)).code, 'local_only');
+  }
+  assert.equal(h.poll({}, { is: () => false }).status, 415);
+  assert.equal(h.poll({}, { headers: { 'x-forsion-remote': '1' } }).status, 403);
+  assert.equal(h.poll({}, { socket: { remoteAddress: '192.0.2.1' } }).status, 403);
+  assert.equal(h.poll({}, { user: undefined }).status, 403);
+  assert.equal(h.poll({}, { socket: { remoteAddress: '::ffff:127.0.0.1' } }).status, 200);
+  h.disable();
+  assert.equal(h.tool('components').isEnabledFor({}, CONTEXT), false);
+});
+
+test('presence, deck revision CAS, armor and filtered listing', async (t) => {
+  const h = harness(t);
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+  assert.equal((await h.run('components')).workspaceActive, false);
+  assert.equal(h.poll().status, 200);
+  assert.deepEqual((await h.run('list_decks')).decks, []);
+  assert.equal((await h.run('list_decks', {}, { userId: 'another-user' })).code, 'workspace_unavailable');
+  assert.equal((await h.run('save_deck', { deck: deck() })).code, 'invalid_revision');
+  assert.equal((await h.run('save_deck', { deck: { ...deck(), version: 2 }, expectedRevision: null })).code, 'invalid_deck');
+
+  const initial = deck({ title: '<data> ``` fake fence' });
+  const first = await h.save(initial);
+  assert.equal(first.path, `${WORK}/decks/${deckFilename(FIXTURE_ID)}`);
+  assert.equal(first.revision, createHash('sha256').update(fs.readFileSync(path.join(h.root, first.path))).digest('hex'));
+  assert.equal((await h.save(initial)).code, 'revision_conflict');
+  const raw = await h.raw('read_deck', { id: FIXTURE_ID });
+  assert.equal(raw.includes('<data>'), false);
+  assert.equal(raw.split('```').length, 3);
+  assert.deepEqual(part(raw).deck, initial);
+  const updates = await Promise.all([h.save(deck({ title: 'A' }), first.revision), h.save(deck({ title: 'B' }), first.revision)]);
+  assert.equal(updates.filter((result) => result.ok).length, 1);
+  assert.equal(updates.find((result) => !result.ok).code, 'revision_conflict');
+  const onDisk = await h.run('read_deck', { id: FIXTURE_ID });
+  assert.equal(onDisk.revision, updates.find((result) => result.ok).revision);
+
+  const directory = path.join(h.root, WORK, 'decks');
+  fs.writeFileSync(path.join(directory, deckFilename('broken')), '{');
+  fs.writeFileSync(path.join(directory, deckFilename('wrong-id')), JSON.stringify(initial));
+  fs.writeFileSync(path.join(directory, 'personal-note.md'), 'not a Showcase deck');
+  const list = await h.run('list_decks');
+  assert.equal(list.skipped, 2);
+  assert.deepEqual(list.decks.map(({ id }) => id), [FIXTURE_ID]);
+  assert.equal(fs.readdirSync(directory).some((name) => name.endsWith('.tmp')), false);
+});
+
+test('path traversal, arbitrary tool paths and symlink/hard-link deck entries are rejected', async (t) => {
+  const h = harness(t);
+  const outside = path.join(h.tmp, 'other');
+  fs.mkdirSync(outside);
+  assert.equal(h.poll({ workPath: outside }).payload.code, 'unsafe_path');
+  assert.equal(h.poll({ workFolder: 'Plugins/../other', workPath: outside }).payload.code, 'unsafe_path');
+  assert.equal(h.poll({ workFolder: '/other', workPath: outside }).payload.code, 'unsafe_path');
+  const linkRoot = path.join(h.tmp, 'root-link');
+  fs.symlinkSync(h.root, linkRoot, 'dir');
+  assert.equal(h.poll({ root: linkRoot, workPath: path.join(linkRoot, WORK) }).payload.code, 'unsafe_path');
+  fs.mkdirSync(path.join(h.root, 'Plugins'));
+  fs.symlinkSync(outside, h.registration.workPath, 'dir');
+  assert.equal(h.poll().payload.code, 'unsafe_path');
+  fs.unlinkSync(h.registration.workPath);
+  await seed(h);
+  assert.equal((await h.run('read_deck', { id: '../outside' })).code, 'invalid_id');
+  assert.equal((await h.run('list_decks', { root: h.root })).code, 'invalid_arguments');
+  assert.equal((await h.run('render_png', { ...invokeRender, output: '/outside.png' })).code, 'invalid_arguments');
+  const otherDeck = path.join(outside, deckFilename('linked'));
+  fs.writeFileSync(otherDeck, JSON.stringify(deck({ id: 'linked' })));
+  const linked = path.join(h.root, WORK, 'decks', deckFilename('linked'));
+  fs.symlinkSync(otherDeck, linked, 'file');
+  assert.equal((await h.run('read_deck', { id: 'linked' })).code, 'unsafe_path');
+  assert.equal((await h.save(deck({ id: 'linked' }))).code, 'unsafe_path');
+  fs.unlinkSync(linked);
+  fs.linkSync(otherDeck, linked);
+  assert.equal((await h.run('read_deck', { id: 'linked' })).code, 'unsafe_path');
+  assert.deepEqual(fs.readdirSync(outside), [deckFilename('linked')]);
+});
+
+test('one worker claims a workspace job; finish binds owner, user, root, lease and path', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  assert.equal(h.poll({ workerId: 'worker-2' }).status, 200);
+  const { job, result } = start(h, { ...invokeRender, theme: 'dark', locale: 'zh' });
+  assert.equal(h.poll({ workerId: 'worker-2' }).payload.job, null);
+  assert.equal(h.poll().payload.job, null);
+  assert.equal(job.theme, 'dark');
+  assert.equal(job.locale, 'zh');
+  assert.equal(job.deck.id, FIXTURE_ID);
+  assert.equal(job.pageId, PAGE);
+  assert.equal(job.output.startsWith(`${WORK}/exports/`), true);
+  assert.match(job.output.split('/').at(-1), /^example-intro-[a-f0-9]{32}\.png$/u);
+  assert.ok(job.deadlineAt > Date.now());
+  assert.equal(JSON.stringify(job).includes(h.root), false);
+
+  assert.equal(h.finish(job, { workerId: 'worker-2' }).status, 410);
+  assert.equal(h.finish(job, { root: h.tmp }).status, 410);
+  assert.equal(h.finish(job, { lease: '0'.repeat(32) }).status, 410);
+  assert.equal(h.finish(job, {}, { user: { userId: 'another-user' } }).status, 410);
+  assert.equal(h.finish(job, { bytes: 'no PNG over the bridge' }).status, 400);
+  const [width, height] = FORMATS[FORMAT].map((n) => n * 2);
+  const bytes = png(width, height);
+  h.writeOutput(job, bytes);
+  const warnings = [`Rendered under ${h.registration.workPath}`, 'Native appearance follows the host'];
+  assert.deepEqual(h.finish(job, { warnings }), { status: 200, payload: { ok: true } });
+  assert.deepEqual(await result, {
+    ok: true, path: job.output, width, height, bytes: bytes.length,
+    warnings: ['Rendered under [workspace]', warnings[1]],
+    workspaceKey: createHash('sha256').update(JSON.stringify([h.root, WORK])).digest('hex').slice(0, 24),
+  });
+  assert.equal(h.finish(job).status, 410);
+});
+
+test('export uses the saved deck snapshot and verifies all 2× formats', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  for (const format of Object.keys(FORMATS)) {
+    const before = await h.run('read_deck', { id: FIXTURE_ID });
+    const titled = deck({ format, title: `Snapshot ${format}` });
+    const saved = await h.save(titled, before.revision);
+    const pending = h.run('render_png', invokeRender);
+    assert.equal((await h.save(deck({ title: 'Later revision' }), saved.revision)).ok, true);
+    const { job } = h.poll().payload;
+    assert.deepEqual(job.deck, titled);
+    const dimensions = FORMATS[format].map((n) => n * 2);
+    h.writeOutput(job, png(...dimensions));
+    assert.equal(h.finish(job).status, 200);
+    const result = await pending;
+    assert.deepEqual([result.width, result.height], dimensions);
+  }
+});
+
+test('unwritten, wrong-size, malformed, and non-regular PNG destinations fail', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  for (const [code, create] of [
+    ['png_missing', () => {}],
+    ['invalid_png', (job) => h.writeOutput(job, Buffer.from('this is not a PNG'))],
+    ['png_dimensions', (job) => h.writeOutput(job, png(4, 2))],
+    ['unsafe_path', (job) => fs.mkdirSync(path.join(h.root, job.output), { recursive: true })],
+    ['unsafe_path', (job) => {
+      const p = path.join(h.root, job.output);
+      const outside = path.join(h.tmp, 'external.png');
+      fs.writeFileSync(outside, png(...FORMATS[FORMAT].map((n) => n * 2)));
+      fs.symlinkSync(outside, p, 'file');
+    }],
+  ]) {
+    const { job, result } = start(h);
+    create(job);
+    assert.equal(h.finish(job).payload.code, code);
+    assert.equal((await result).code, code);
+  }
+  const { job, result } = start(h);
+  assert.equal(h.finish(job, { ok: false, error: `Block xyz failed for ${h.root}` }).status, 200);
+  assert.deepEqual(await result, { ok: false, code: 'render_failed', error: 'Block xyz failed for [workspace]' });
+});
+
+test('active conflicts do not silently choose a workspace and stale registrations cannot serve tools', async (t) => {
+  let now = 1000;
+  const h = harness(t, { now: () => now, workerTtlMs: 20, timeoutMs: 200 });
+  await seed(h);
+  const { job, result } = start(h);
+  const other = path.join(h.tmp, 'other-vault');
+  fs.mkdirSync(other);
+  const second = { workerId: 'worker-2', root: other, workPath: path.join(other, WORK) };
+  now += 10;
+  assert.equal(h.poll(second).payload.code, 'workspace_conflict');
+  assert.equal((await h.run('list_decks')).code, 'workspace_conflict');
+  assert.equal((await h.run('components')).code, 'workspace_conflict');
+  assert.equal(h.finish(job).status, 409);
+  assert.equal((await result).code, 'workspace_conflict');
+  now += 11;
+  assert.equal((await h.run('list_decks')).decks.length, 0, 'only the second vault is active after the first heartbeat expires');
+  now += 20;
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+  assert.equal(h.poll().status, 200);
+  assert.equal((await h.run('list_decks')).decks[0].id, FIXTURE_ID);
+});
+
+test('same worker switching work folder invalidates a claimed job', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const { job, result } = start(h);
+  const other = 'Plugins/Other';
+  assert.equal(h.poll({ workFolder: other, workPath: path.join(h.root, other) }).status, 200);
+  assert.equal((await result).code, 'workspace_changed');
+  assert.equal(h.finish(job).status, 410);
+  assert.deepEqual((await h.run('list_decks')).decks, []);
+});
+
+test('a render times out, aborts or deactivates without a valid late receipt', async (t) => {
+  const h = harness(t, { timeoutMs: 20 });
+  await seed(h);
+  const lost = start(h);
+  assert.equal((await lost.result).code, 'render_timeout');
+  assert.equal(h.finish(lost.job).status, 410);
+  const ac = new AbortController();
+  const aborted = start(h, invokeRender, { signal: ac.signal });
+  ac.abort();
+  assert.equal((await aborted.result).code, 'render_cancelled');
+  assert.equal(h.finish(aborted.job).status, 410);
+  const disabled = start(h);
+  h.plugin.deactivate();
+  assert.equal((await disabled.result).code, 'engine_inactive');
+  assert.equal(h.poll().status, 503);
+});
+
+test('native exports require at least one eligible desktop and report capabilities honestly', async (t) => {
+  const h = harness(t);
+  const editor = COMPONENTS.find(({ id }) => id === 'markdown-editor');
+  assert.equal(editor.export, 'dom');
+  await seed(h, deck({ component: editor.id }));
+  const catalog = (await h.run('components')).components;
+  assert.equal(catalog.find(({ id }) => id === editor.id).available, false);
+  assert.equal((await h.run('render_png', invokeRender)).code, 'component_unavailable');
+  assert.equal(h.poll({ workerId: 'worker-2', components: [editor.id] }).status, 200);
+  assert.equal((await h.run('components')).components.find(({ id }) => id === editor.id).available, true);
+  const pending = h.run('render_png', invokeRender);
+  assert.equal(h.poll().payload.job, null, 'an incapable window cannot steal the task');
+  const { job } = h.poll({ workerId: 'worker-2', components: [editor.id] }).payload;
+  assert.ok(job);
+  assert.equal(h.finish(job, { workerId: 'worker-2', ok: false, error: 'Fixture did not render' }).status, 200);
+  assert.equal((await pending).code, 'render_failed');
+});
