@@ -1,0 +1,11 @@
+{
+  "id": "showcase",
+  "name": { "zh": "演示工作室", "en": "Showcase" },
+  "icon": "boxes",
+  "version": "1.0.0",
+  "layout": {
+    "main": [{ "type": "plugin:showcase:stage", "mainPage": true, "pinned": true }],
+    "left": [{ "type": "workspace", "pinned": true, "params": { "mode": "plugin:showcase:decks" } }]
+  },
+  "requires": { "views": ["plugin:showcase:stage", "workspace"] }
+}
