@@ -276,7 +276,7 @@ async function main() {
       }
       assert(!model.errors.length, `scripted model rejected the run: ${model.errors.join('; ')}\n${q(events.slice(-5)).slice(0, 1600)}\n${host.log}`);
       const result = events.find((item) => item.type === 'tool_result')?.payload;
-      assert(result && events.some((item) => item.type === 'done'), `${toolName} missing tool_result/done: ${q(events.slice(-6)).slice(0, 2200)}\n${host.log}`);
+      assert(result && events.some((item) => item.type === 'done'), `${toolName} missing tool_result/done: ${q(events.slice(-6)).slice(0, 2200)}\nmodel attempts: ${q(model.attempts.slice(-12))}\n${host.log}`);
       assert.equal(typeof result.result, 'string');
       if (!toolName.startsWith('showcase_')) {
         assert(!result.isError, `${toolName} errored: ${result.result}`);

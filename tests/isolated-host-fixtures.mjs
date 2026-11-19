@@ -16,7 +16,7 @@ export const deck = {
 
 export function scriptedModel() {
   const plans = new Map();
-  const errors = [];
+  const errors = [], attempts = [];
   const plan = (name, args) => {
     const message = `Showcase isolated host ${randomUUID()}`;
     plans.set(message, { name, args, called: false });
@@ -38,12 +38,16 @@ export function scriptedModel() {
       // The engine may add prompt context to a user-role message and append temporary hints
       // later in the same run. Locate this fixture's unique marker without matching its wrappers.
       const transcript = JSON.stringify(input.messages?.filter((m) => m.role === 'user') ?? []);
-      const message = transcript.match(/Showcase isolated host [0-9a-f-]{36}/g)?.at(-1);
+      // The engine can append recalled exchanges after the current message. Pick
+      // the newest issued plan in the transcript, not the last textual occurrence.
+      const markers = new Set(transcript.match(/Showcase isolated host [0-9a-f-]{36}/g));
+      const message = [...plans.keys()].findLast(marker => markers.has(marker));
       const selected = plans.get(message);
       let delta = { role: 'assistant', content: 'Isolated fixture complete.' }, finish = 'stop';
       // The first-frame title inference also streams the user's message, but has no tools.
       // It cannot consume the plan. The harness requires the actual tool_result before passing.
       const exposed = input.tools?.map((t) => t.function?.name) ?? [];
+      attempts.push({ tool: selected?.name, armed: selected ? !selected.called : null, exposed: exposed.includes(selected?.name), count: exposed.length, stream: input.stream });
       if (exposed.length) assert(selected, 'unplanned model request with tools');
       if (selected && !selected.called && exposed.length) {
         assert(exposed.includes(selected.name), `${selected.name} not available at inference (got: ${exposed.join(', ')})`);
@@ -67,7 +71,7 @@ export function scriptedModel() {
       res.end(JSON.stringify({ error: { message: error.message } }));
     }
   }
-  return { plan, handle, errors };
+  return { plan, handle, errors, attempts };
 }
 
 // A valid checkerboard PNG to exercise the isolated ENGINE receipt path without a desktop.
