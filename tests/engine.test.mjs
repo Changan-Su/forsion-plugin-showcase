@@ -60,10 +60,10 @@ function harness(t, options) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, bytes);
   }
-  return { tmp, root, registration, plugin, meta, routes, tool, raw, run, save, poll, finish, writeOutput, disable() { enabled = false; } };
+  return { tmp, root, registration, plugin, meta, routes, tool, raw, run, save, poll, finish, post, writeOutput, disable() { enabled = false; } };
 }
 
-function png(width, height) {
+function png(width, height, compressed = deflateSync(Buffer.alloc((width * 4 + 1) * height))) {
   const chunk = (type, data) => {
     const result = Buffer.alloc(12 + data.length);
     result.writeUInt32BE(data.length, 0);
@@ -75,11 +75,12 @@ function png(width, height) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header[8] = 8; // 8-bit grayscale, no interlace
+  header[8] = 8;
+  header[9] = 6; // 8-bit RGBA, no interlace
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
     chunk('IHDR', header),
-    chunk('IDAT', deflateSync(Buffer.alloc((width + 1) * height))),
+    chunk('IDAT', compressed),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
@@ -100,7 +101,7 @@ function start(h, args = invokeRender, context) {
 test('registration uses scoped POST routes and plugin/local-run gates', async (t) => {
   const h = harness(t);
   assert.equal(h.meta.id, 'showcase-engine');
-  assert.deepEqual([...h.routes.keys()], ['/poll', '/finish']);
+  assert.deepEqual([...h.routes.keys()], ['/poll', '/release', '/finish']);
   assert.deepEqual(h.meta.toolProvider.tools().map(({ name }) => name), ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png'].map((name) => `showcase_${name}`));
   assert.equal(h.tool('save_deck').capabilities.approval, 'command');
   for (const context of [{ execMode: 'sandbox' }, { remote: {} }, { client: 'web/1' }, { runOrigin: 'unattended' }]) {
@@ -129,7 +130,8 @@ test('presence, deck revision CAS, armor and filtered listing', async (t) => {
   const initial = deck({ title: '<data> ``` fake fence' });
   const first = await h.save(initial);
   assert.equal(first.path, `${WORK}/decks/${deckFilename(FIXTURE_ID)}`);
-  assert.equal(first.revision, createHash('sha256').update(fs.readFileSync(path.join(h.root, first.path))).digest('hex'));
+  assert.match(first.revision, /^[0-9a-f]{64}$/u);
+  assert.equal((await h.run('read_deck', { id: FIXTURE_ID })).revision, first.revision);
   assert.equal((await h.save(initial)).code, 'revision_conflict');
   const raw = await h.raw('read_deck', { id: FIXTURE_ID });
   assert.equal(raw.includes('<data>'), false);
@@ -237,9 +239,20 @@ test('export uses the saved deck snapshot and verifies all 2× formats', async (
 test('unwritten, wrong-size, malformed, and non-regular PNG destinations fail', async (t) => {
   const h = harness(t);
   await seed(h);
+  const [width, height] = FORMATS[FORMAT].map(n => n * 2);
+  const valid = png(width, height);
+  const brokenCrc = Buffer.from(valid); brokenCrc[45] ^= 1;
+  const pixels = Buffer.alloc((width * 4 + 1) * height); pixels[0] = 5;
   for (const [code, create] of [
     ['png_missing', () => {}],
     ['invalid_png', (job) => h.writeOutput(job, Buffer.from('this is not a PNG'))],
+    ['invalid_png', (job) => h.writeOutput(job, valid.subarray(0, 33))],
+    ['invalid_png', (job) => h.writeOutput(job, valid.subarray(0, -12))],
+    ['invalid_png', (job) => h.writeOutput(job, Buffer.concat([valid, Buffer.of(0)]))],
+    ['invalid_png', (job) => h.writeOutput(job, brokenCrc)],
+    ['invalid_png', (job) => h.writeOutput(job, png(width, height, deflateSync(pixels)))],
+    ['invalid_png', (job) => h.writeOutput(job, png(width, height, deflateSync(pixels.subarray(1))))],
+    ['invalid_png', (job) => h.writeOutput(job, png(width, height, deflateSync(Buffer.alloc(pixels.length + 1))))],
     ['png_dimensions', (job) => h.writeOutput(job, png(4, 2))],
     ['unsafe_path', (job) => fs.mkdirSync(path.join(h.root, job.output), { recursive: true })],
     ['unsafe_path', (job) => {
@@ -290,6 +303,45 @@ test('same worker switching work folder invalidates a claimed job', async (t) =>
   assert.equal((await result).code, 'workspace_changed');
   assert.equal(h.finish(job).status, 410);
   assert.deepEqual((await h.run('list_decks')).decks, []);
+});
+
+test('revisions cannot be replayed into a second work folder with identical bytes', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const previous = await h.run('read_deck', { id: FIXTURE_ID });
+  const workFolder = 'Plugins/Showcase copy';
+  const workPath = path.join(h.root, workFolder);
+  fs.cpSync(path.join(h.root, WORK), workPath, { recursive: true });
+  assert.equal(h.poll({ workFolder, workPath }).status, 200);
+  assert.notEqual((await h.run('read_deck', { id: FIXTURE_ID })).revision, previous.revision);
+  assert.equal((await h.save(deck({ title: 'No overwrite' }), previous.revision)).code, 'revision_conflict');
+});
+
+test('worker release immediately revokes an owned lease and rejects late polls', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const { job, result } = start(h);
+  const release = { workerId: h.registration.workerId };
+  assert.equal(h.post('/release', release, { headers: { 'x-forsion-remote': '1' } }).status, 403);
+  assert.equal(h.post('/release', release).status, 200);
+  assert.equal((await result).code, 'worker_released');
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+  assert.equal(h.finish(job).payload.code, 'invalid_lease');
+  assert.equal(h.poll().payload.code, 'worker_released');
+  assert.equal(h.post('/release', { workerId: 'late-first-poll' }).status, 200);
+  assert.equal(h.poll({ workerId: 'late-first-poll' }).payload.code, 'worker_released');
+  assert.equal(h.poll({ workerId: 'next-worker' }).status, 200);
+  assert.ok((await h.run('list_decks')).ok);
+});
+
+test('demo Markdown rejects normalized references without changing safe content', () => {
+  const d = deck({ component: 'markdown-editor' });
+  const check = en => validateDeck({ ...d, data: { note: { ...d.data.note, en } } });
+  for (const ref of ['[[Demo note]]', '[Folder/Demo.md]', '&lsqb;Demo.md&rsqb;',
+    '&amp;#91;Demo.md&#x5D;', '［Demo.md］', '&lbrack;Demo note&ZeroWidthSpace;&rbrack;',
+    '&#60;img src=x&#62;', 'ｈｔｔｐｓ&colon;//example.invalid']) assert.throws(() => check(ref), /demo Markdown/u);
+  const safe = '# Demo\n- Text &amp; figures\n- 2 &lt; 3';
+  assert.equal(check(safe).data.note.en, safe);
 });
 
 test('a render times out, aborts or deactivates without a valid late receipt', async (t) => {

@@ -354,6 +354,14 @@ async function main() {
     const final = (await render).value;
     assert(final.ok && final.path === job.output && final.width === 2160 && final.height === 2880 && final.bytes === png.length, `render result: ${q(final)}`);
     check('real render tool + scoped queue: single claim, wrong lease rejected, verified 2× PNG receipt (fixture worker, not desktop)');
+
+    await api(`${route}/release`, { body: { workerId: poll.workerId }, headers: { 'x-forsion-remote': '1' }, status: 403 });
+    for (const workerId of [poll.workerId, 'other-test-worker']) {
+      assert.deepEqual(await api(`${route}/release`, { body: { workerId } }), { ok: true });
+    }
+    assert.equal((await api(`${route}/poll`, { body: poll, status: 410 })).code, 'worker_released');
+    assert.equal((await call('showcase_list_decks', {})).value.code, 'workspace_unavailable');
+    check('scoped release: rejects remote requests, drops workspace immediately, rejects late poll');
   } finally {
     try { await cleanup(); } finally { await fs.rm(root, { recursive: true, force: true }); }
   }

@@ -15,6 +15,7 @@ const noWorkspace = () => new ShowcaseError('workspace_unavailable', 'Open Showc
 const conflict = () => new ShowcaseError('workspace_conflict', 'More than one Showcase workspace is active. Keep only the intended workspace open and wait for the others to expire.', 409);
 const expired = () => new ShowcaseError('render_timeout', 'The desktop did not finish this PNG export before its deadline.', 410);
 const revoked = () => new ShowcaseError('invalid_lease', 'This render lease does not exist, has expired, or no longer belongs to this worker.', 410);
+const workerGone = () => new ShowcaseError('worker_released', 'The desktop closed or changed its Showcase workspace.', 410);
 const cancelled = () => new ShowcaseError('render_cancelled', 'This PNG export was cancelled.', 409);
 const offline = () => new ShowcaseError('engine_inactive', 'The Showcase engine is no longer active.', 503);
 const moved = () => new ShowcaseError('workspace_changed', 'The active Showcase workspace changed while this render was pending.', 409);
@@ -73,6 +74,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   function sweep(state) {
     const time = now();
     for (const [id, worker] of state.workers) if (worker.expiresAt <= time) state.workers.delete(id);
+    for (const [id, expiresAt] of state.released) if (expiresAt <= time) state.released.delete(id);
     const workers = [...state.workers.values()];
     const representative = workers.find(({ ws }) => ws.workStat) ?? workers[0];
     const conflicted = workers.some(({ ws }) => !sameWorkspace(representative.ws, ws));
@@ -93,12 +95,12 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     // Sweep on entry; only pending render calls hold timers.
     for (const [id, state] of users) {
       sweep(state);
-      if (!state.workers.size && !state.jobs.size) users.delete(id);
+      if (!state.workers.size && !state.jobs.size && !state.released.size) users.delete(id);
     }
     let state = users.get(user);
     if (!state && create) {
       if (users.size >= MAX_USERS) fail('workspace_limit', 'Too many local Showcase workspaces are registered.', 429);
-      users.set(user, state = { workers: new Map(), jobs: new Map() });
+      users.set(user, state = { workers: new Map(), jobs: new Map(), released: new Map() });
     }
     return state;
   }
@@ -131,6 +133,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
       fail('invalid_components', 'The desktop must report an array of component IDs.');
     }
     const old = getState(user);
+    if (old?.released.has(id)) throw workerGone();
     let ws;
     try { ws = createWorkspace(body.root, body.workFolder, body.workPath); } catch (error) {
       if (old?.workers.delete(id)) sweep(old);
@@ -199,6 +202,19 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     });
   }
 
+  function release(user, body) {
+    objectArgs(body, ['workerId']);
+    const id = workerId(body.workerId);
+    // Reject a late poll for this registration, even if release arrived first.
+    const state = getState(user, true);
+    state.workers.delete(id);
+    for (const job of state.jobs.values()) if (job.owner === id) settle(state, job, workerGone());
+    state.released.set(id, now() + Math.max(workerTtlMs, timeoutMs, 5000));
+    if (state.released.size > 256) state.released.delete(state.released.keys().next().value);
+    sweep(state);
+    return { ok: true };
+  }
+
   function finish(user, body) {
     objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error']);
     const worker = workerId(body.workerId);
@@ -229,7 +245,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   }
 
   return {
-    active, components, poll, render, finish,
+    active, components, poll, render, finish, release,
     close() {
       closed = true;
       for (const state of users.values()) for (const job of state.jobs.values()) settle(state, job, offline());

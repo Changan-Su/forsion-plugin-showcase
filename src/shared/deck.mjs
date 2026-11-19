@@ -36,10 +36,34 @@ function choice(x, values, at) { need(values.includes(x), at, `expected ${values
 function number(x, min, max, at, integer = true) {
   need(Number.isFinite(x) && (!integer || Number.isInteger(x)) && x >= min && x <= max, at, `expected ${integer ? 'integer' : 'number'} ${min}..${max}`);
 }
+
+// Use the same conservative check in Node and the renderer. Unknown named
+// entities are rejected rather than relying on two different HTML parsers.
+const entities = new Map(Object.entries({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  lsqb: '[', lbrack: '[', rsqb: ']', rbrack: ']', colon: ':', tab: '\t', newline: '\n', bsol: '\\' }));
+function markdownProbe(input, at) {
+  let value = input;
+  for (let pass = 0; pass < 8; pass++) {
+    const next = value.normalize('NFKC').replace(/\p{Cf}/gu, '')
+      .replace(/&#(x[0-9a-f]+|[0-9]+);?|&([a-z][a-z0-9]*);|&(amp|lt|gt|quot|nbsp)(?![\w;])/giu, (_, code, named, legacy) => {
+        if (code) {
+          const n = /^x/iu.test(code) ? parseInt(code.slice(1), 16) : Number(code);
+          return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : '\ufffd';
+        }
+        const decoded = entities.get((named ?? legacy).toLowerCase());
+        need(decoded !== undefined, at, 'unsupported HTML entity in demo Markdown');
+        return decoded;
+      });
+    if (next === value) return next;
+    value = next;
+  }
+  throw new Error(`${at}: nested Markdown entities exceed the validation limit`);
+}
 function text(x, at, max, markdown = false) {
   need(typeof x === 'string' && x.length <= max && !/[\x00-\x08\x0B\x0C\x0E-\x1F]/u.test(x), at, 'invalid or too long text');
   // The embedded renderer can otherwise resolve wikilinks and assets against the real vault.
-  if (markdown) need(!/\[\s*\[|!\s*\[|\]\s*\(|^\s*\[[^\]\n]+\]\s*:|<\/?[a-z!]|\b(?:https?|file|amadeus-asset|data)\s*:/imu.test(x), at, 'links, HTML and embedded assets are not allowed in demo Markdown');
+  if (markdown) need(!/[\[\]]|<\/?[a-z!]|\b(?:https?|file|amadeus-asset|data)\s*:/iu.test(markdownProbe(x, at)), at,
+    'square brackets, file references, links, HTML and embedded assets are not allowed in demo Markdown');
 }
 function localized(x, at, max, markdown = false) {
   if (typeof x === 'string') return text(x, at, max, markdown);

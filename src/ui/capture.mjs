@@ -1,5 +1,6 @@
 import { toCanvas } from 'html-to-image';
 import { pngSize } from '../shared/deck.mjs';
+import { inspectLayout } from './layout.mjs';
 
 function captureError(zh, en) {
   return Object.assign(new Error(en), { zh, en });
@@ -84,6 +85,12 @@ export async function capturePng(stage, { signal } = {}) {
   // Yield a frame for native React and font metrics, but never ask for a system screenshot.
   await within(new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))), signal, 2500);
   const { width, height } = stage;
+  const layout = inspectLayout(stage);
+  if (layout.cropped.length) {
+    const ids = layout.cropped.join(', ');
+    throw captureError(`原生块 ${ids} 的内容超出容器，未写入 PNG。请放大块或缩短内容。`,
+      `Native blocks ${ids} have clipped content. Enlarge the blocks or reduce their content. No PNG was written.`);
+  }
   let canvas;
   try {
     canvas = await within(toCanvas(stage.element, {
@@ -99,7 +106,8 @@ export async function capturePng(stage, { signal } = {}) {
     const info = pngSize(bytes);
     if (info.width !== width * 2 || info.height !== height * 2) throw captureError('PNG 文件头尺寸不正确。', 'The PNG header does not match the expected dimensions.');
     check(signal);
-    return { bytes, ...info, warnings: [...stage.warnings] };
+    const warnings = [...stage.warnings, ...layout.warnings];
+    return { bytes, ...info, warnings: warnings.length <= 16 ? warnings : [...warnings.slice(0, 15), `more-layout-warnings:${warnings.length - 15}`] };
   } catch (error) {
     if (error?.zh) throw error;
     throw captureError('DOM 栅格化失败，未写入 PNG。', 'DOM rasterization failed; no PNG was written.');

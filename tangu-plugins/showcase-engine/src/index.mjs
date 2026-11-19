@@ -99,6 +99,7 @@ export function createPlugin(options) {
       });
       ctx.registerScopedRoutes((router) => {
         router.post('/poll', route(jobs.poll));
+        router.post('/release', route(jobs.release));
         router.post('/finish', route(jobs.finish));
       });
     },

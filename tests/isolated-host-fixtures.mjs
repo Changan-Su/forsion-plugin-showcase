@@ -92,9 +92,14 @@ export function fixturePng(width, height) {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width);
   header.writeUInt32BE(height, 4);
-  header[8] = 1; // one-bit grayscale, filter 0 on every row
-  const pitch = 1 + Math.ceil(width / 8);
+  header[8] = 8; header[9] = 2; // RGB, filter 0 on every row
+  const pitch = 1 + width * 3;
   const image = Buffer.alloc(height * pitch);
-  for (let y = 0; y < height; y++) image.fill(Math.floor(y / 24) % 2 ? 0x0f : 0xf0, y * pitch + 1, (y + 1) * pitch);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x += 24) {
+      image.fill((Math.floor(x / 24) + Math.floor(y / 24)) % 2 ? 0x0f : 0xf0,
+        y * pitch + 1 + x * 3, y * pitch + 1 + Math.min(width, x + 24) * 3);
+    }
+  }
   return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(image)), chunk('IEND', Buffer.alloc(0))]);
 }

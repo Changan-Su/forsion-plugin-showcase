@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { deckFilename, isId, pngSize, validateDeck } from '../../../src/shared/deck.mjs';
+import { verifyCanvasPng } from './png.mjs';
 
 export class ShowcaseError extends Error {
   constructor(code, message, status = 400) {
@@ -17,8 +18,13 @@ const changed = () => fail('file_changed', 'A Showcase file changed during the o
 const conflict = () => fail('revision_conflict', 'The deck changed. Read it again before saving, or use a new ID for a new deck.', 409);
 const MAX_DECK_BYTES = 1024 * 1024;
 const MAX_LISTED = 256;
-const PNG_HEADER_BYTES = 33;
-const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+const MAX_PNG_BYTES = 40 * 1024 * 1024;
+const revisionFor = (ws, name, bytes) => {
+  const { stat } = walk(ws);
+  if (!stat) unsafePath();
+  return createHash('sha256').update(JSON.stringify([ws.rootPath, ws.rootStat.dev, ws.rootStat.ino,
+    ws.workFolder, stat.dev, stat.ino, name])).update('\0').update(bytes).digest('hex');
+};
 const sameEntry = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
 const stableFile = (a, b) => sameEntry(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 const lstat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });
@@ -92,7 +98,7 @@ function target(ws, folder, name) {
   return { file, stat: dir.stat ? lstat(file) : null };
 }
 
-function readRegular(ws, folder, name, maxBytes, headerOnly = false) {
+function readRegular(ws, folder, name, maxBytes) {
   const before = target(ws, folder, name);
   if (!before.stat) return null;
   if (!isSafeFile(before.stat)) unsafePath();
@@ -102,8 +108,11 @@ function readRegular(ws, folder, name, maxBytes, headerOnly = false) {
     const stat = fs.fstatSync(fd);
     if (!isSafeFile(stat)) unsafePath();
     if (!stableFile(stat, before.stat) || !stableFile(stat, target(ws, folder, name).stat)) changed();
-    if (!headerOnly && stat.size > maxBytes) fail('deck_too_large', 'The deck exceeds the 1 MiB storage limit.', 413);
-    const bytes = Buffer.alloc(Math.min(stat.size, maxBytes));
+    if (stat.size > maxBytes) {
+      if (folder === 'exports') fail('invalid_png', 'The PNG exceeds the 40 MiB export limit.', 413);
+      fail('deck_too_large', 'The deck exceeds the 1 MiB storage limit.', 413);
+    }
+    const bytes = Buffer.alloc(stat.size);
     for (let offset = 0; offset < bytes.length;) {
       const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
       if (!count) changed();
@@ -137,7 +146,7 @@ export function readDeck(ws, id) {
   }
   checkDeck(deck);
   if (deck.id !== id) fail('invalid_deck', 'The stored deck ID does not match its filename.');
-  return { deck, revision: sha256(file.bytes), path: `${ws.workFolder}/decks/${name}` };
+  return { deck, revision: revisionFor(ws, name, file.bytes), path: `${ws.workFolder}/decks/${name}` };
 }
 
 const suffix = deckFilename('probe').slice('probe'.length);
@@ -174,7 +183,7 @@ export function saveDeck(ws, deck, expectedRevision) {
   if (bytes.length > MAX_DECK_BYTES) fail('deck_too_large', 'The deck exceeds the 1 MiB storage limit.', 413);
   const checkCurrent = () => {
     const current = readRegular(ws, 'decks', name, MAX_DECK_BYTES);
-    if ((current ? sha256(current.bytes) : null) !== expectedRevision) conflict();
+    if ((current ? revisionFor(ws, name, current.bytes) : null) !== expectedRevision) conflict();
   };
   checkCurrent();
   const dir = walk(ws, ['decks'], true);
@@ -201,7 +210,7 @@ export function saveDeck(ws, deck, expectedRevision) {
   } finally {
     if (ownTemp && sameEntry(dir.stat, walk(ws, ['decks']).stat)) fs.unlinkSync(temp);
   }
-  return { id: deck.id, revision: sha256(bytes), path: `${ws.workFolder}/decks/${name}` };
+  return { id: deck.id, revision: revisionFor(ws, name, bytes), path: `${ws.workFolder}/decks/${name}` };
 }
 
 export function ensureUnusedOutput(ws, filename) {
@@ -209,11 +218,10 @@ export function ensureUnusedOutput(ws, filename) {
 }
 
 export function verifyPng(ws, filename, expectedWidth, expectedHeight) {
-  const file = readRegular(ws, 'exports', filename, PNG_HEADER_BYTES, true);
+  const file = readRegular(ws, 'exports', filename, MAX_PNG_BYTES);
   if (!file) fail('png_missing', 'The desktop did not write the reserved PNG.', 422);
   let dimensions;
   try {
-    if (file.size < PNG_HEADER_BYTES) throw new Error('Incomplete IHDR');
     dimensions = pngSize(file.bytes);
   } catch {
     fail('invalid_png', 'The reserved output does not have a valid PNG header.', 422);
@@ -221,6 +229,9 @@ export function verifyPng(ws, filename, expectedWidth, expectedHeight) {
   const { width, height } = dimensions;
   if (width !== expectedWidth || height !== expectedHeight) {
     fail('png_dimensions', `The PNG header reports ${width}×${height}; expected ${expectedWidth}×${expectedHeight}.`, 422);
+  }
+  try { verifyCanvasPng(file.bytes, width, height); } catch {
+    fail('invalid_png', 'The PNG is incomplete, damaged, or not a supported desktop canvas export.', 422);
   }
   return { width, height, bytes: file.size };
 }
