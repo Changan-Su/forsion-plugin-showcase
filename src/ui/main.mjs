@@ -173,7 +173,9 @@ export function activate(ctx) {
       if (!frame || !stage) return;
       const scale = Math.min(1, Math.max(0, viewport.clientWidth - 32) / stage.width, Math.max(0, viewport.clientHeight - 32) / stage.height);
       frame.style.width = `${stage.width * scale}px`; frame.style.height = `${stage.height * scale}px`;
-      stage.element.style.transform = `scale(${scale})`;
+      // The native whiteboard measures its viewport using CSS zoom; a transform
+      // makes it measure an already-shrunk rectangle without compensating.
+      stage.element.style.zoom = String(Math.max(scale, 0.001));
     }
     function message(text, error = false) { status.textContent = text; status.dataset.error = String(error); }
     function resetControls() { for (const c of controls) c.dispose?.(); controls = []; for (const c of [...tool.querySelectorAll('.sc-control')]) c.remove(); }

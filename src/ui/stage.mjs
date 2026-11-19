@@ -59,6 +59,8 @@ export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture =
   const [width, height] = FORMATS[page.format];
   const element = node(parent, 'article', 'sc-stage');
   Object.assign(element.style, { width: `${width}px`, height: `${height}px` });
+  // Both panels scale from the same 1080px design width in preview and export.
+  element.style.setProperty('--sc-format-scale', String(width / FORMATS['3:4'][0]));
   element.dataset.theme = theme;
   element.lang = locale === 'zh' ? 'zh-CN' : 'en';
   element.setAttribute('aria-label', localText(page.title ?? deck.title, locale));
@@ -84,8 +86,9 @@ export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture =
     if (b.kind === 'concept') {
       el.classList.add(`sc-concept-${b.style}`);
       const data = deck.data[b.data];
-      node(el, 'span', 'sc-tag', b.label ? localText(b.label, locale) : data.kind === 'markdown' ? 'MARKDOWN' : tr(locale, '演示提示词', 'PROMPT'));
-      node(el, 'pre', 'sc-code', localText(data, locale));
+      const panel = node(el, 'div', 'sc-concept-content sc-panel-content');
+      node(panel, 'span', 'sc-tag', b.label ? localText(b.label, locale) : data.kind === 'markdown' ? 'MARKDOWN' : tr(locale, '演示提示词', 'PROMPT'));
+      node(panel, 'pre', 'sc-code', localText(data, locale));
     }
     if (b.kind !== 'native') continue;
     el.dataset.component = b.component;
@@ -101,7 +104,7 @@ export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture =
       continue;
     }
     try {
-      const mount = node(slot, 'div', 'sc-native-mount');
+      const mount = node(slot, 'div', b.component === 'board' ? 'sc-native-mount' : 'sc-native-mount sc-panel-content');
       const handle = adapter[1](ctx, mount, deck.data[b.data], locale, theme, () => { slot.dataset.ready = 'yes'; }, b);
       if (!handle?.dispose) throw new Error('Missing native handle');
       mounts.push(handle);
