@@ -1,0 +1,7 @@
+{
+  "models": [{ "id": "demo", "name": "Demo model", "provider": "openai", "contextWindow": 400000 }],
+  "runs": [{ "events": [
+    { "type": "token", "delay": 60, "payload": { "delta": "Start with the calendar: confirm Friday’s launch review.\n\n" } },
+    { "type": "token", "delay": 60, "payload": { "delta": "Then collect the screenshots and update the launch brief." } }
+  ] }]
+}

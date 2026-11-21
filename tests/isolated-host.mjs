@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deck, fixturePng, modelId, scriptedModel } from './isolated-host-fixtures.mjs';
 import { parseArgs } from 'node:util';
 
@@ -21,16 +21,6 @@ const skillSlug = 'showcase-design';
 const toolNames = ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png'].map((s) => `showcase_${s}`);
 const route = `/extensions/${bundleId}/${engineId}`;
 const sandboxExec = '/usr/bin/sandbox-exec';
-const opts = parseArgs({ options: {
-  genesis: { type: 'string', default: path.resolve(repo, '../../Forsion-Genesis') },
-  engine: { type: 'string' },
-  preflight: { type: 'boolean' },
-  help: { type: 'boolean' },
-} }).values;
-if (opts.help) {
-  console.log('node tests/isolated-host.mjs [--genesis <Forsion-Genesis>] [--engine <dist/standalone/main.js>] [--preflight]\n--preflight checks an empty real engine and scripted model transport; it does not verify Showcase.');
-  process.exit(0);
-}
 
 const check = (message) => console.log(`PASS ${message}`);
 const within = (root, file) => path.relative(root, file).split(path.sep)[0] !== '..' && !path.isAbsolute(path.relative(root, file));
@@ -43,8 +33,6 @@ const proc = [];
 const servers = [];
 const stop = new AbortController();
 const onInt = () => stop.abort(new Error('Interrupted'));
-process.on('SIGINT', onInt);
-process.on('SIGTERM', onInt);
 
 async function listen(handler) {
   const srv = createServer(handler);
@@ -162,7 +150,7 @@ async function copyBundle(dest) {
     }
   }
   await fs.mkdir(dest, { recursive: true });
-  for (const top of new Set(['manifest.json', m.main, 'package.json', 'icon.png', 'icon.svg', 'assets', 'spaces', 'agents', 'skills'])) {
+  for (const top of new Set(['manifest.json', m.main, 'package.json', 'icon.png', 'icon.svg', 'assets', 'spaces', 'agents', 'skills', 'fixtures'])) {
     const src = path.resolve(repo, top);
     assert(within(repo, src), `bundle path escapes repo: ${top}`);
     if (await exists(src)) {
@@ -177,7 +165,7 @@ async function copyBundle(dest) {
   }
 }
 
-async function main() {
+async function main(opts, live) {
   assert.equal(process.platform, 'darwin', 'This harness requires macOS sandbox-exec; no unsandboxed fallback.');
   await fs.access(sandboxExec);
   assert(Number(process.versions.node.split('.')[0]) >= 22, 'Node 22+ is required');
@@ -260,7 +248,7 @@ async function main() {
       const { runId } = await api('/agent/runs', { body: { session_id: id, model_id: modelId, message: model.plan(toolName, args), agent_config: config, client: 'desktop/2.14.2' } });
       assert(runId, 'engine did not create a real agent run');
       const res = await fetch(`${local(port)}/agent/runs/${runId}/events`, {
-        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(65000)]), headers: { Authorization: `Bearer ${token}` }, redirect: 'error',
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(live ? 325_000 : 65_000)]), headers: { Authorization: `Bearer ${token}` }, redirect: 'error',
       });
       assert.equal(res.status, 200);
       const events = [];
@@ -305,6 +293,11 @@ async function main() {
     const visible = await api(`/agent/skills?agentSlug=${agentSlug}`);
     assert(visible.skills.some((s) => s.id === `local:${skillSlug}`), 'Showcase skill not visible to the director');
     check('director roster and SOUL.md seeding; design skill catalog and director visibility');
+
+    if (live) {
+      await live({ run, env, profile, home: shared, vault, workPath, call, backendUrl: local(port), token, signal: stop.signal });
+      return;
+    }
 
     const poll = { root: vault, workFolder, workPath, workerId: 'isolated-harness', components: ['markdown-editor'] };
     await api(`${route}/poll`, { body: poll, bearer: '', status: 401 });
@@ -367,6 +360,19 @@ async function main() {
   }
 }
 
-try { await main(); }
-catch (error) { console.error(error.stack ?? error); process.exitCode = 1; }
-finally { process.off('SIGINT', onInt); process.off('SIGTERM', onInt); }
+export async function runIsolated(opts, live) {
+  process.on('SIGINT', onInt);
+  process.on('SIGTERM', onInt);
+  try { await main(opts, live); }
+  finally { process.off('SIGINT', onInt); process.off('SIGTERM', onInt); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const opts = parseArgs({ options: {
+    genesis: { type: 'string', default: path.resolve(repo, '../../Forsion-Genesis') },
+    engine: { type: 'string' }, preflight: { type: 'boolean' }, help: { type: 'boolean' },
+  } }).values;
+  if (opts.help) console.log('node tests/isolated-host.mjs [--genesis <Forsion-Genesis>] [--engine <dist/standalone/main.js>] [--preflight]\n--preflight checks an empty real engine and scripted model transport; it does not verify Showcase.');
+  else try { await runIsolated(opts); }
+  catch (error) { console.error(error.stack ?? error); process.exitCode = 1; }
+}

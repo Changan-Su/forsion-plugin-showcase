@@ -10,6 +10,12 @@ export const COMPONENTS = Object.freeze([
 ]);
 const catalog = new Map(COMPONENTS.map((x) => [x.id, x]));
 export const isId = (s) => typeof s === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/u.test(s);
+export const STAGE_CODES = Object.freeze(['unsupported', 'invalid', 'denied', 'busy', 'fixture-invalid', 'plugin-missing', 'timeout', 'closed', 'error', 'window-size', 'window-not-captured']);
+export const MAX_RENDER_BUDGET = 300_000;
+export const renderBudget = page => {
+  const windows = page.blocks.filter(b => b.kind === 'window');
+  return Math.min(MAX_RENDER_BUDGET, 30_000 + (windows.length ? 65_000 + windows.reduce((ms, b) => ms + 45_000 + 17_000 * b.steps.length, 0) : 0));
+};
 export function deckFilename(id) {
   if (!isId(id)) throw new Error('Invalid deck ID');
   return `${id}.showcase.json`;
@@ -122,6 +128,52 @@ function validateData(d, at) {
   }
 }
 
+const stageString = (value, max, at, blank = false) => need(typeof value === 'string' && value.length <= max && (blank || value.trim()) && !value.includes('\0'), at, 'invalid stage string');
+
+function validateWindow(b, at, base) {
+  fields(b, [...base, 'stage', 'steps'], ['label', 'capture'], at);
+  if (Object.hasOwn(b, 'label')) localized(b.label, `${at}.label`, 120);
+  const s = b.stage;
+  fields(s, ['fixture', 'plugins'], ['engine', 'clock'], `${at}.stage`);
+  need(isId(s.fixture), `${at}.stage.fixture`, 'use a bare fixture name, not a path');
+  items(s.plugins, 16, `${at}.stage.plugins`);
+  const plugins = new Set();
+  for (const id of s.plugins) unique(id, plugins, `${at}.stage.plugins`);
+  if (Object.hasOwn(s, 'engine')) choice(s.engine, ['none', 'scripted'], `${at}.stage.engine`);
+  if (s.plugins.includes('forsion-calendar')) need(s.engine === 'scripted', `${at}.stage.engine`, 'personal calendar needs scripted');
+  if (Object.hasOwn(s, 'clock')) {
+    const m = typeof s.clock === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/u.exec(s.clock);
+    const d = m && new Date(`${s.clock}:00Z`);
+    need(d && Number.isFinite(+d) && d.toISOString().slice(0, 16) === s.clock, `${at}.stage.clock`, 'expected a valid YYYY-MM-DDTHH:mm local time');
+  }
+  items(b.steps, 20, `${at}.steps`);
+  for (const [i, step] of b.steps.entries()) {
+    const spot = `${at}.steps[${i}]`;
+    switch (step?.action) {
+      case 'space': case 'command':
+        fields(step, ['action', 'id'], [], spot); stageString(step.id, 200, spot); break;
+      case 'click':
+        fields(step, ['action', 'target'], [], spot); stageString(step.target, 500, spot); break;
+      case 'type':
+        fields(step, ['action', 'text'], ['target', 'append'], spot); stageString(step.text, 4000, spot, true);
+        if (Object.hasOwn(step, 'target')) stageString(step.target, 500, spot);
+        if (Object.hasOwn(step, 'append')) need(typeof step.append === 'boolean', spot, 'append must be boolean');
+        break;
+      case 'press':
+        fields(step, ['action', 'key'], [], spot); stageString(step.key, 60, spot); break;
+      case 'scroll':
+        fields(step, ['action', 'dy'], ['target'], spot); number(step.dy, -5000, 5000, spot);
+        if (Object.hasOwn(step, 'target')) stageString(step.target, 500, spot);
+        break;
+      default: throw new Error(`${spot}: unknown stage action`);
+    }
+  }
+  if (Object.hasOwn(b, 'capture')) {
+    fields(b.capture, ['selector'], [], `${at}.capture`);
+    stageString(b.capture.selector, 500, `${at}.capture.selector`);
+  }
+}
+
 export function validateDeck(deck) {
   fields(deck, ['version', 'id', 'title', 'data', 'pages'], [], 'deck');
   need(deck.version === 1 && isId(deck.id), 'deck', 'expected version 1 and a valid ID');
@@ -147,7 +199,8 @@ export function validateDeck(deck) {
       items(b.box, 4, `${spot}.box`, 4);
       const [x, y, bw, bh] = b.box;
       number(x, 0, w - 1, spot); number(y, 0, h - 1, spot); number(bw, 1, w - x, spot); number(bh, 1, h - y, spot);
-      if (b.kind === 'background') {
+      if (b.kind === 'window') validateWindow(b, spot, base);
+      else if (b.kind === 'background') {
         fields(b, [...base, 'style'], [], spot); choice(b.style, ['paper', 'mist', 'ink'], spot);
       } else if (b.kind === 'text') {
         fields(b, [...base, 'text'], ['size', 'align', 'style'], spot); localized(b.text, spot, 1000);

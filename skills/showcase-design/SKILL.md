@@ -57,3 +57,23 @@ Do not use full chat or records: they require real sessions or a database. Markd
 ```
 
 One feature per page. Use one short headline, clear margins and strong contrast. Give the native interface the wider frame; show just enough code to explain what changed. Reuse the same data reference for the source and native view. Keep demos short enough to fit without scrolling. Inspect a phone-sized preview for clipped lines, tiny text, and blank native content before recommending publication. Even when export reports success, this final visual review is separate.
+
+## Full-window PNGs
+
+Use `kind: "window"` when the actual app layout matters (calendar, workspace navigation, or a conversation with a real shell). For a single inline editor, table or prompt, prefer a `native` block. The demo stage reads only shipped fixtures, never the user's notes or calendar. No video. On an old desktop only `window` needs an upgrade.
+
+Use a bare packaged fixture name (`workspace`), not a filesystem path, and name installed plugin IDs (for Store installs, the effective `market-…` ID). Keep steps short: at most 20. Allowed shapes are `{action:"space",id}`, `{action:"command",id}`, `{action:"click",target}`, `{action:"type",text,target?,append?}`, `{action:"press",key}`, `{action:"scroll",dy,target?}`; a target is visible text or `css:<selector>` (use stable selectors). For a full window omit `capture`; `{capture:{selector}}` takes a crop and fills the block in proportion. Choose an exact integer CSS aspect ratio within 640–3840 × 480–2400. Capture is 2× and inherits the page theme and locale. With only a preview, do not assume a stage has opened: click Take a shot, or call `showcase_render_png` to fill missing captures. Only cached shots are allowed by the view's Export PNG button.
+
+**Personal calendar.** Use `engine: "scripted"`; `none` cannot read it. Put a real, readable `human/CALENDAR.db` inside the fixture, not in `vault/`. It is a classic DbFile JSON (`version`, `name`, `columns`, `rows`, no `source`; max 8 MB). Every column needs `id`, `name`, `type`; every row needs `id`, `cells`. Use `name` (`text`), `date` (`calendarDate`), optionally `done` (`checkbox`); a checkbox column makes every row look like a to-do. Example date: `"2026-11-20T14:00/2026-11-20T15:00"`. `engine.json` is required; `{ "runs": [] }` is enough for calendar alone. A link at `human/` or `CALENDAR.db`, an unreadable file, or invalid data returns `fixture-invalid`. GET/PUT use that stage's in-memory calendar only. Set the clock to a week with fixture events.
+
+Independent sample blocks for English 16:9 pages (one per page, with other blocks in the remaining space). Navigation text may vary with locale; verify it on stage.
+
+```json
+[
+  {"id":"calendar","kind":"window","box":[704,216,1152,768],"stage":{"fixture":"workspace","plugins":["forsion-calendar"],"engine":"scripted","clock":"2026-11-20T10:00"},"steps":[{"action":"space","id":"Calendar"}]},
+  {"id":"notes","kind":"window","box":[704,216,1152,768],"stage":{"fixture":"workspace","plugins":[],"engine":"none"},"steps":[{"action":"space","id":"amadeus"},{"action":"press","key":"Mod+P"},{"action":"type","text":"Launch brief"},{"action":"press","key":"Enter"}]},
+  {"id":"conversation","kind":"window","box":[704,216,1152,768],"stage":{"fixture":"workspace","plugins":[],"engine":"scripted"},"steps":[{"action":"space","id":"tangu"},{"action":"type","target":"css:textarea","text":"What should we finish this week?"},{"action":"press","key":"Enter"}]}
+]
+```
+
+If the tool returns a stage error, point to its `blockId`. Ask before retrying `denied`; do not replace a failed screenshot with an imitation. Keep pages short enough for serial capture; an export has at most five minutes.

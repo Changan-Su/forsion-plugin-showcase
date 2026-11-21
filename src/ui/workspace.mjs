@@ -14,6 +14,18 @@ export async function keyOf(ws) {
   return Array.from(new Uint8Array(digest).slice(0, 12), b => b.toString(16).padStart(2, '0')).join('');
 }
 const deckPath = (ws, id) => `${ws.workFolder}/decks/${deckFilename(id)}`;
+export function windowCache(ctx, ws, signal) {
+  function path(key) {
+    signal?.throwIfAborted();
+    if (!same(ws, snapshot(ctx))) throw new Error('The Showcase workspace changed.');
+    if (!/^[a-f0-9]{64}$/u.test(key)) throw new Error('Invalid screenshot cache key.');
+    return `${ws.workFolder}/.window-cache/${key}.png`;
+  }
+  return {
+    async read(key) { const bytes = await ctx.app.readBytes?.(path(key)); path(key); return bytes ?? null; },
+    async write(key, bytes) { await ctx.app.writeBytes(path(key), bytes); path(key); },
+  };
+}
 export function exportPath(ws, deck, page, suffix) {
   if (!isId(deck) || !isId(page) || !/^[a-f0-9]{32}$/u.test(suffix)) throw new Error('Invalid output identifiers');
   return `${ws.workFolder}/exports/${deck.slice(0, 48)}-${page.slice(0, 48)}-${suffix}.png`;

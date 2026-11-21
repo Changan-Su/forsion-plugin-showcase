@@ -1,4 +1,5 @@
 import { FORMATS, localText, validateDeck } from '../shared/deck.mjs';
+import { canStage } from './window.mjs';
 
 export const tr = (locale, zh, en) => locale === 'en' ? en : zh;
 export function node(parent, tag, className, text) {
@@ -38,6 +39,13 @@ export const nativeMounts = {
 };
 export const availableComponents = ctx => Object.entries(nativeMounts).filter(([, adapter]) => typeof adapter[0](ctx) === 'function').map(([id]) => id);
 
+const embeddedPng = blob => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result);
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(blob);
+});
+
 function waitFor(element, predicate, signal, timeout = 5200) {
   if (signal.aborted) return Promise.resolve(false);
   if (predicate(element)) return Promise.resolve(true);
@@ -51,7 +59,7 @@ function waitFor(element, predicate, signal, timeout = 5200) {
   });
 }
 
-export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture = false }) {
+export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture = false, shots, readShot, takeShot }) {
   validateDeck(deck);
   const page = deck.pages.find(p => p.id === pageId);
   if (!page) throw new Error('Page not found');
@@ -77,6 +85,45 @@ export function mountStage(ctx, parent, { deck, pageId, theme, locale, capture =
     el.dataset.block = b.id;
     const [left, top, w, h] = b.box;
     Object.assign(el.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
+    if (b.kind === 'window') {
+      const label = localText(b.label ?? b.id, locale);
+      const uiLang = ctx.getLocale?.() === 'en' ? 'en' : 'zh';
+      const image = node(el, 'img', 'sc-window-image');
+      image.alt = label;
+      if (b.capture) image.classList.add('sc-window-crop');
+      if (!capture) image.hidden = true;
+      const empty = capture ? null : node(el, 'div', 'sc-window-empty', label);
+      const button = !capture && canStage(ctx) && takeShot && node(el, 'button', 'btn sm sc-window-shot', tr(uiLang, '拍一张', 'Take a shot'));
+      if (button) {
+        button.setAttribute('aria-label', tr(uiLang, `拍一张：${label}`, `Take a shot: ${label}`));
+        button.onclick = () => takeShot(b, theme, locale);
+      }
+      pending.push((async () => {
+        try {
+          const bytes = capture ? shots?.get(b.id) : await readShot?.(b, theme, locale, abort.signal);
+          if (abort.signal.aborted || (!bytes && !capture)) return;
+          if (!bytes) throw new Error('Missing captured PNG');
+          const blob = new Blob([bytes], { type: 'image/png' });
+          if (capture) {
+            const url = await embeddedPng(blob);
+            if (abort.signal.aborted) return;
+            image.src = url;
+          } else {
+            const url = URL.createObjectURL(blob);
+            mounts.push({ dispose: () => URL.revokeObjectURL(url) });
+            image.src = url;
+          }
+          await image.decode();
+          if (abort.signal.aborted) return;
+          image.hidden = false;
+          empty?.remove();
+        } catch (error) {
+          issue(b, empty, error.code ?? 'error', error.zh ?? '截图读不出来，请重拍。', error.en ?? 'Could not load the screenshot. Take it again.');
+          if (button && ['unsupported', 'window-size'].includes(error.code)) button.remove();
+        }
+      })());
+      continue;
+    }
     if (b.kind === 'background') el.classList.add(`sc-bg-${b.style}`);
     if (b.kind === 'text') {
       el.classList.add(`sc-text-${b.style ?? 'body'}`); el.textContent = localText(b.text, locale);

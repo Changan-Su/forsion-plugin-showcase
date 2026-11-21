@@ -32,6 +32,20 @@
 
 ## 引擎接口
 
+`window` 块适合展示整扇原生窗口，例如日历、笔记库和对话。打开预览不会启动舞台；没缓存时，先点块上的「拍一张」，否则视图的「导出 PNG」会指明缺图的块并停止。`showcase_render_png` 会串行拍摄缺图的块，逐块关闭舞台，首拍由宿主询问许可。截图缓存按块、页面主题和语言写在工作文件夹的 `.window-cache/`。只出 PNG，不录屏。旧版 Forsion 仍可使用其他块，`window` 会提示升级。
+
+[`fixtures/workspace/`](fixtures/workspace/) 随包提供现编的笔记、日历和对话回放；安装不会把它们写入用户库或工作文件夹。拍个人日历必须用 `engine: "scripted"`；`engine: "none"` 读不到个人日历。只拍日历时，fixture 的 `engine.json` 可写 `{ "runs": [] }`。`human/CALENDAR.db` 放在 fixture 内，与 `vault/` 并列，是普通 DbFile JSON（`version`、`name`、`columns`、`rows`，无 `source`），最大 8 MB；列有 `id` / `name` / `type`，行有 `id` / `cells`。`human/` 或文件是软链、不可读、格式有错时，舞台返回 `fixture-invalid`。舞台里改日历只改本次回放的内存。示例使用 `name`、`date` 列，试用不带 `done` 的纯日程样式；`date` 的值如 `2026-11-20T14:00/2026-11-20T15:00`。含勾选列时，每一行都会画成带勾选框的待办。块格式及日历、笔记、对话的短步骤见[导演技能](skills/showcase-design/SKILL.md#full-window-pngs)。
+
 `showcase_components` 查能力，`showcase_list_decks` 列稿件，`showcase_read_deck` 按 `id` 取稿与版本，`showcase_save_deck` 用 `deck` 和 `expectedRevision` 保存（新建传 `null`），`showcase_render_png` 用 `id`、`pageId` 及可选 `theme`、`locale` 导出。桌面必须有本地活动库；引擎不会用对话工作目录猜库位置。
 
 `node check.mjs` 运行回归。隔离 Tangu 台架见 [`tests/isolated-host.md`](tests/isolated-host.md)。
+
+### 真舞台验收（macOS，持锁运行）
+
+从 Showcase 仓库根目录运行。需要现成的 Genesis `desktop/out/`、对应 worktree 的 Electron/Playwright 依赖、已构建的 standalone Tangu，以及可用的 Swift 工具链（用系统 Vision 识别真实出图中的日程）。默认路径指向同级 Genesis 的 `genesis-plugin-stage` worktree 和 `Forsion-Genesis` 的 standalone 产物；若不同，可用 `--genesis`、`--engine` 指定。
+
+```sh
+node tests/stage-live.mjs --output "$(mktemp -d)/showcase-calendar.png"
+```
+
+脚本不构建、不改 Genesis；在临时 HOME、userData 和本地引擎里安装实际 Showcase 包。由真实 `showcase_render_png` 生成 3840 × 2160 PNG（左概念卡，右原生日历）。除了核尺寸，还从右栏 PNG 像素辨认至少一条具名演示日程；识别失败会报错并保留已输出的 PNG，便于看图。输出路径必须是新文件。该测试需在 Genesis 的 Electron 台架锁下由维护者运行。

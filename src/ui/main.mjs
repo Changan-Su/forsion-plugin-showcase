@@ -1,8 +1,9 @@
 import css from './stage.css';
-import { FORMATS, isId, localText, pngSize } from '../shared/deck.mjs';
+import { FORMATS, isId, localText, pngSize, renderBudget, validateDeck, STAGE_CODES } from '../shared/deck.mjs';
 import { capturePng } from './capture.mjs';
 import { availableComponents, mountStage, node, tr } from './stage.mjs';
-import { decodeResult, exportPath, importDeck, isOutput, keyOf, listDecks, loadDeck, same, snapshot, writePng } from './workspace.mjs';
+import { decodeResult, exportPath, importDeck, isOutput, keyOf, listDecks, loadDeck, same, snapshot, windowCache, writePng } from './workspace.mjs';
+import { createWindows, prepareWindows } from './window.mjs';
 
 const title = { zh: '演示工作室', en: 'Showcase' };
 const intro = { zh: '导入演示稿 JSON，或请演示导演新建一份。', en: 'Import a demo deck JSON or ask the Showcase Director to make one.' };
@@ -23,19 +24,22 @@ const warnings = (ctx, codes) => [
   }) : []),
 ].filter(Boolean).join(' ');
 
-async function render(ctx, options, ws, output, signal, deadlineAt) {
+async function render(ctx, windows, options, ws, output, signal, deadlineAt) {
+  const page = validateDeck(options.deck).pages.find(p => p.id === options.pageId);
+  if (!page) throw new Error('Page not found');
+  const shots = await prepareWindows(windows, page, options.theme, options.locale, windowCache(ctx, ws, signal), { mode: deadlineAt ? 'fill' : 'cached', signal });
   const host = node(document.body, 'div', 'sc-offscreen');
   host.setAttribute('aria-hidden', 'true'); host.inert = true;
   let stage;
   try {
-    stage = mountStage(ctx, host, { ...options, capture: true });
+    stage = mountStage(ctx, host, { ...options, shots, capture: true });
     const png = await capturePng(stage, { signal });
     await writePng(ctx, ws, output, png, { signal, deadlineAt });
     return png;
   } finally { stage?.dispose(); host.remove(); }
 }
 
-function pollEngine(ctx) {
+function pollEngine(ctx, windows) {
   let current;
   const request = (path, body, signal) => ctx.tangu.request('showcase-engine', path, { method: 'POST', body, signal });
   async function tick(worker) {
@@ -49,14 +53,16 @@ function pollEngine(ctx) {
       if (!job || controller.signal.aborted) return;
       const r = { workerId, id: job.id, lease: job.lease, root: ws.root, workFolder: ws.workFolder };
       try {
-        if (!Number.isFinite(job.deadlineAt) || job.deadlineAt <= Date.now() || job.deadlineAt - Date.now() > 32_000 ||
+        const page = validateDeck(job.deck).pages.find(p => p.id === job.pageId);
+        if (!page || !Number.isFinite(job.deadlineAt) || job.deadlineAt <= Date.now() || job.deadlineAt - Date.now() > renderBudget(page) + 2000 ||
           !same(ws, snapshot(ctx)) || job.output !== exportPath(ws, job.deck.id, job.pageId, job.id) ||
           ![undefined, 'light', 'dark'].includes(job.theme) || ![undefined, 'zh', 'en'].includes(job.locale)) throw new Error('Invalid render task or workspace changed');
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
-        const png = await render(ctx, job, ws, job.output, signal, job.deadlineAt);
+        const png = await render(ctx, windows, job, ws, job.output, signal, job.deadlineAt);
         Object.assign(r, { ok: true, warnings: png.warnings });
       } catch (err) {
         Object.assign(r, { ok: false, error: err?.en ?? 'The desktop could not export this page. Check the active vault and native blocks.' });
+        if (STAGE_CODES.includes(err?.code) && isId(err.blockId)) Object.assign(r, { code: err.code, blockId: err.blockId });
       }
       if (!controller.signal.aborted) await request('/finish', r, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
     } catch { interval = Math.min(10_000, 1500 * 2 ** Math.min(++worker.idle, 3)); }
@@ -120,7 +126,8 @@ function registerCard(ctx) {
 export function activate(ctx) {
   ctx.addStyle?.(css);
   registerCard(ctx);
-  const poll = pollEngine(ctx);
+  const windows = createWindows(ctx);
+  const poll = pollEngine(ctx, windows);
   const subscribers = new Set(), views = new Set();
   let list = [], active = null, workspace = null, generation = 0, refreshTimer, watchTimer, pendingRefresh = false, stopped = false;
   let release = Promise.resolve();
@@ -244,10 +251,28 @@ export function activate(ctx) {
       const info = node(tool, 'span', 'sc-control'); const [w,h] = FORMATS[page.format];
       info.textContent = `${w} × ${h} · ${page.format}`;
       frame = node(viewport, 'div', 'sc-frame');
-      stage = mountStage(ctx, frame, { deck, pageId: page.id, theme, locale });
+      const ws = deckWorkspace;
+      stage = mountStage(ctx, frame, { deck, pageId: page.id, theme, locale,
+        readShot: (block, mode, lang, signal) => windows.get(block, mode, lang, windowCache(ctx, ws, signal), { signal }),
+        takeShot: ctx.app.writeBytes ? takeShot : undefined,
+      });
       fit(); message(warnings(ctx, stage.warnings));
       const current = stage;
       void current.ready.then(() => { if (stage === current && stage.issues.length && !busy) message(stage.issues.map(e => localText(e, appLocale(ctx))).join(' · '), true); });
+    }
+    async function takeShot(block, mode, lang) {
+      const ws = deckWorkspace;
+      if (busy || syncWorkspace() || !same(ws, snapshot(ctx))) return;
+      const operation = manual = new AbortController();
+      const signal = AbortSignal.any([io.signal, operation.signal]);
+      busy = true; out.disabled = true;
+      message(t(ctx, `正在拍摄 ${block.id}…`, `Capturing ${block.id}…`));
+      try {
+        await windows.get(block, mode, lang, windowCache(ctx, ws, signal), { mode: 'retake', signal });
+        if (!closed && manual === operation) { draw(); message(t(ctx, `已拍摄 ${block.id}。`, `Captured ${block.id}.`)); }
+      } catch (e) {
+        if (!closed && manual === operation) message(localText(e, appLocale(ctx)) || t(ctx, `拍摄 ${block.id} 失败。`, `Could not capture ${block.id}.`), true);
+      } finally { if (manual === operation) { manual = undefined; busy = false; if (!closed) out.disabled = !deck || !ctx.app.writeBytes; } }
     }
     out.onclick = async () => {
       const changed = syncWorkspace();
@@ -262,7 +287,7 @@ export function activate(ctx) {
       try {
         const pageId = deck.pages[pageIndex].id;
         const path = exportPath(ws, deck.id, pageId, suffix());
-        const png = await render(ctx, { deck, pageId, theme, locale }, ws, path, AbortSignal.any([io.signal, operation.signal]));
+        const png = await render(ctx, windows, { deck, pageId, theme, locale }, ws, path, AbortSignal.any([io.signal, operation.signal]));
         if (!closed && manual === operation) message(`${t(ctx, '已导出', 'Exported')} · ${png.width} × ${png.height} · ${path} ${warnings(ctx, png.warnings)}`);
       } catch (e) {
         if (!closed && manual === operation) message(localText(e, appLocale(ctx)) || t(ctx, '导出失败，未确认输出文件。请检查活动库和工作文件夹。', 'Export failed; no output was confirmed. Check the active vault and work folder.'), true);

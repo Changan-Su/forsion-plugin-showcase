@@ -378,3 +378,22 @@ test('native exports require at least one eligible desktop and report capabiliti
   assert.equal(h.finish(job, { workerId: 'worker-2', ok: false, error: 'Fixture did not render' }).status, 200);
   assert.equal((await pending).code, 'render_failed');
 });
+
+test('window jobs keep the lease through the permission wait and preserve host errors and block IDs', async (t) => {
+  let now = 1000;
+  const h = harness(t, { now: () => now });
+  const saved = deck();
+  saved.pages[0].blocks.push({ id: 'calendar', kind: 'window', box: [40, 40, 900, 600],
+    stage: { fixture: 'workspace', plugins: ['forsion-calendar'], engine: 'scripted' }, steps: [{ action: 'space', id: 'calendar' }] });
+  await seed(h, saved);
+  for (const code of ['denied', 'busy', 'timeout', 'plugin-missing', 'fixture-invalid', 'unsupported', 'window-size']) {
+    h.poll();
+    const { result, job } = start(h);
+    assert(job.deadlineAt - now > 90_000);
+    now += 61_000; // desktop is still in its claimed job, not issuing idle polls
+    assert.equal(h.finish(job, { ok: false, code, blockId: 'calendar', error: 'Stage error' }).status, 200);
+    const failure = await result;
+    assert.equal(failure.code, code);
+    assert.equal(failure.blockId, 'calendar');
+  }
+});

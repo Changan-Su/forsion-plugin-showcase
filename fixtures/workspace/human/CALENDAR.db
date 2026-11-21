@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "name": "My calendar",
+  "columns": [
+    { "id": "name", "name": "Name", "type": "text" },
+    { "id": "date", "name": "Date", "type": "calendarDate" }
+  ],
+  "rows": [
+    { "id": "demo-launch-review", "cells": { "name": "Launch review", "date": "2026-11-20T14:00/2026-11-20T15:00" } },
+    { "id": "demo-storyboard", "cells": { "name": "Storyboard", "date": "2026-11-17T10:00/2026-11-17T11:00" } },
+    { "id": "demo-asset-check", "cells": { "name": "Asset check", "date": "2026-11-19T11:00/2026-11-19T12:00" } }
+  ]
+}

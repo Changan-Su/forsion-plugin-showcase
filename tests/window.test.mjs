@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { validateDeck } from '../src/shared/deck.mjs';
+import { createWindows, prepareWindows, shootWindow, stageWindow, windowKey } from '../src/ui/window.mjs';
+import { windowCache } from '../src/ui/workspace.mjs';
+
+const block = { id: 'calendar', kind: 'window', box: [704, 216, 1152, 768], stage: {
+  fixture: 'workspace', plugins: ['forsion-calendar'], engine: 'scripted', clock: '2026-11-20T10:00',
+}, steps: [{ action: 'space', id: 'Calendar' }] };
+const page = { id: 'p', format: '16:9', theme: 'light', locale: 'en', blocks: [block] };
+const validate = b => validateDeck({ version: 1, id: 'example', title: 'Example', data: {}, pages: [{ ...page, blocks: [b] }] });
+const minimalPng = (w, h) => {
+  const bytes = Buffer.alloc(33);
+  Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+  bytes.writeUInt32BE(w, 16);
+  bytes.writeUInt32BE(h, 20);
+  return bytes;
+};
+const stub = () => {
+  const calls = [], cached = new Map();
+  const cache = { read: key => cached.get(key) ?? null, write: (key, bytes) => { cached.set(key, bytes); } };
+  const ctx = { stage: { open: async options => {
+    calls.push(['open', options]);
+    return {
+      space: id => calls.push(['space', id]),
+      capture: selector => { calls.push(['capture', selector]); return { bytes: minimalPng(options.window[0] * 2, options.window[1] * 2) }; },
+      close: () => calls.push(['close']),
+    };
+  } } };
+  return { calls, cached, cache, ctx, windows: createWindows(ctx) };
+};
+
+test('window validates only package fixture IDs, a local clock and the six bounded operations', () => {
+  validate({ ...block, capture: { selector: 'main' }, steps: [ ...block.steps,
+    { action: 'command', id: 'a:b' }, { action: 'click', target: 'css:#one' }, { action: 'type', text: '', append: false },
+    { action: 'press', key: 'Mod+P' }, { action: 'scroll', dy: -80 },
+  ] });
+  for (const change of [
+    { stage: { ...block.stage, fixture: '../workspace' } }, { stage: { ...block.stage, fixture: 'fixtures/workspace' } },
+    { stage: { ...block.stage, plugins: ['https://example.org'] } }, { stage: { ...block.stage, plugins: ['calendar', 'calendar'] } },
+    { stage: { ...block.stage, engine: 'none' } }, { stage: { ...block.stage, clock: '2026-02-30T10:00' } },
+    { stage: { ...block.stage, clock: '2026-11-20T10:00Z' } }, { stage: { ...block.stage, includeSelf: true } },
+    { steps: Array.from({ length: 21 }, () => block.steps[0]) }, { steps: [{ action: 'record' }] },
+    { steps: [{ action: 'command', id: 'x', args: { path: '/tmp' } }] }, { steps: [{ action: 'click', target: '' }] },
+    { steps: [{ action: 'type', text: 'x', append: 1 }] }, { steps: [{ action: 'scroll', dy: 5.5 }] },
+    { capture: { rect: [0, 0, 10, 10] } }, { capture: { selector: '', rect: [] } },
+  ]) assert.throws(() => validate({ ...block, ...change }), /calendar/u);
+});
+
+test('full-window ratio is exact at 2×, including sizes that need to grow', () => {
+  assert.deepEqual(stageWindow(block), [1152, 768, 2]);
+  assert.deepEqual(stageWindow({ ...block, box: [0, 0, 128, 80] }), [768, 480, 2]);
+  assert.throws(() => stageWindow({ ...block, box: [0, 0, 1, 600] }), { code: 'window-size', blockId: block.id });
+});
+
+test('preview stays passive, manual export refuses a missing shot, and fill reuses the canonical cache', async () => {
+  const { calls, cached, cache, windows } = stub();
+  assert.equal(await windows.get(block, 'light', 'en', cache), null);
+  await assert.rejects(windows.get(block, 'light', 'en', cache, { mode: 'cached' }), { code: 'window-not-captured', blockId: block.id });
+  assert.deepEqual(calls, []);
+  const other = { ...block, id: 'another', capture: { selector: '.calendar' } };
+  const result = await prepareWindows(windows, { ...page, blocks: [block, other] }, undefined, undefined, cache, { mode: 'fill' });
+  assert.equal(result.size, 2);
+  assert.deepEqual(calls.map(([op]) => op), ['open', 'space', 'capture', 'close', 'open', 'space', 'capture', 'close']);
+  assert.deepEqual(calls[0][1], { fixture: 'fixtures/workspace', plugins: ['forsion-calendar'], engine: 'scripted', clock: block.stage.clock, theme: 'light', locale: 'en', window: [1152, 768, 2] });
+  assert.deepEqual(calls[6][1], { selector: '.calendar' });
+  const reordered = { ...block, stage: { clock: block.stage.clock, plugins: block.stage.plugins, engine: 'scripted', fixture: 'workspace' } };
+  assert.equal(await windowKey(reordered, 'light', 'en'), [...cached.keys()][0]);
+  assert.equal(await windows.get(reordered, 'light', 'en', cache, { mode: 'fill' }), result.get(block.id));
+  assert.equal(await windows.get(block, 'dark', 'en', cache), null);
+  assert.equal(await windows.get(block, 'light', 'zh', cache), null);
+  assert.equal(await windows.get({ ...block, label: 'Changed' }, 'light', 'en', cache), null);
+  assert.equal(calls.length, 8);
+  await windows.get(block, 'light', 'en', cache, { mode: 'retake' });
+  assert.equal(calls.length, 12);
+});
+
+test('parallel callers serialize and reuse the shot produced by the first caller', async () => {
+  const { calls, cache, windows } = stub();
+  const fill = () => windows.get(block, 'light', 'en', cache, { mode: 'fill' });
+  const [a, b] = await Promise.all([fill(), fill()]);
+  assert.equal(a, b);
+  assert.deepEqual(calls.map(([op]) => op), ['open', 'space', 'capture', 'close']);
+});
+
+test('old host and real stage codes remain block errors; failure closes once and does not cache', async () => {
+  await assert.rejects(shootWindow({}, block, 'light', 'en'), { code: 'unsupported', blockId: block.id });
+  for (const code of ['denied', 'busy', 'timeout', 'plugin-missing', 'fixture-invalid']) {
+    const { ctx, cached, cache, windows } = stub();
+    ctx.stage.open = async () => { throw Object.assign(new Error('From host'), { code }); };
+    await assert.rejects(windows.get(block, 'light', 'en', cache, { mode: 'fill' }), { code, blockId: block.id });
+    assert.equal(cached.size, 0);
+  }
+  const { ctx, cached, cache, windows } = stub();
+  let closes = 0;
+  ctx.stage.open = async () => ({ space: async () => {}, capture: async () => ({ bytes: minimalPng(12, 34) }), close: () => { closes++; } });
+  await assert.rejects(windows.get(block, 'light', 'en', cache, { mode: 'fill' }), { code: 'error', blockId: block.id });
+  assert.equal(closes, 1);
+  assert.equal(cached.size, 0);
+  ctx.stage.open = async () => ({ space: () => { throw Object.assign(new Error('Action timed out'), { code: 'timeout' }); }, close: () => { closes++; } });
+  await assert.rejects(windows.get(block, 'light', 'en', cache, { mode: 'fill' }), { code: 'timeout', blockId: block.id });
+  assert.equal(closes, 2);
+});
+
+test('an open resolving after abort is closed and does not start replay', async () => {
+  const stop = new AbortController(), calls = [];
+  const ctx = { stage: { async open() {
+    stop.abort();
+    return { space: () => calls.push('space'), close: () => calls.push('close') };
+  } } };
+  await assert.rejects(shootWindow(ctx, block, 'light', 'en', stop.signal));
+  assert.deepEqual(calls, ['close']);
+});
+
+test('the disk cache stays in the active work folder and rejects stale workspace access', async () => {
+  let root = 'test-vault';
+  const paths = [];
+  const ctx = { app: { vaultRoot: () => root, workFolder: () => 'Plugins/showcase',
+    readBytes: async path => { paths.push(path); return null; }, writeBytes: async path => { paths.push(path); } } };
+  const cache = windowCache(ctx, { root, workFolder: 'Plugins/showcase', workPath: null });
+  const key = await windowKey(block, 'light', 'en');
+  assert.equal(await cache.read(key), null);
+  await cache.write(key, minimalPng(2304, 1536));
+  assert.deepEqual(paths, Array(2).fill(`Plugins/showcase/.window-cache/${key}.png`));
+  root = 'other';
+  await assert.rejects(cache.write(key, new Uint8Array()), /workspace changed/iu);
+  assert.equal(paths.length, 2);
+});
+
+test('bundled fixture supplies invented classic calendar rows and scripted chat', async () => {
+  const load = async name => JSON.parse(await readFile(new URL(`../fixtures/workspace/${name}`, import.meta.url), 'utf8'));
+  const calendar = await load('human/CALENDAR.db');
+  assert.equal(calendar.version, 2);
+  assert.equal(calendar.source, undefined);
+  assert.deepEqual(calendar.columns.map(c => [c.id, c.type]), [['name', 'text'], ['date', 'calendarDate']]);
+  assert.equal(calendar.rows.find(r => r.cells.name === 'Launch review').cells.date, '2026-11-20T14:00/2026-11-20T15:00');
+  assert((await load('engine.json')).runs[0].events.some(event => event.type === 'token'));
+});

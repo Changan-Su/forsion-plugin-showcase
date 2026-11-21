@@ -79,7 +79,11 @@ function checkPaint(canvas, stage) {
 // Stage render/capture boundary. A future host-pixel implementation can replace this module.
 export async function capturePng(stage, { signal } = {}) {
   await within(stage.ready, signal, 6500);
-  if (stage.issues.length) throw captureError(stage.issues.map(e => e.zh).join('；'), stage.issues.map(e => e.en).join('; '));
+  if (stage.issues.length) {
+    const error = captureError(stage.issues.map(e => e.zh).join('；'), stage.issues.map(e => e.en).join('; '));
+    const window = stage.issues.find(e => e.code === 'error');
+    throw window ? Object.assign(error, { code: window.code, blockId: window.id }) : error;
+  }
   const doc = stage.element.ownerDocument;
   await within(Promise.all([doc.fonts?.ready, inspectStage(stage)]), signal, 2500);
   // Yield a frame for native React and font metrics, but never ask for a system screenshot.

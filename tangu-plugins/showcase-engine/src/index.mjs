@@ -1,11 +1,12 @@
-import { createJobs, objectArgs, RENDER_TIMEOUT_MS } from './jobs.mjs';
+import { createJobs, objectArgs } from './jobs.mjs';
+import { MAX_RENDER_BUDGET } from '../../../src/shared/deck.mjs';
 import { fail, listDecks, readDeck, saveDeck, ShowcaseError } from './store.mjs';
 
 const ID = 'showcase-engine';
 const id = (description) => ({ type: 'string', description });
 const parameters = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const errorValue = (error) => error instanceof ShowcaseError
-  ? { code: error.code, error: error.message, status: error.status }
+  ? { code: error.code, error: error.message, status: error.status, ...(error.blockId ? { blockId: error.blockId } : {}) }
   : { code: 'filesystem_or_engine_error', error: 'Showcase could not complete the local operation.', status: 500 };
 
 export function armor(value) {
@@ -62,8 +63,8 @@ export function createPlugin(options) {
               const data = await run(args, context);
               return armor({ ok: true, ...data });
             } catch (err) {
-              const { code, error } = errorValue(err);
-              return armor({ ok: false, code, error });
+              const { status: _status, ...failure } = errorValue(err);
+              return armor({ ok: false, ...failure });
             }
           },
         };
@@ -83,7 +84,7 @@ export function createPlugin(options) {
           ({ deck, expectedRevision }, c) => saveDeck(jobs.active(c.userId).ws, deck, expectedRevision)),
         tool('render_png', 'Ask the local Showcase desktop to render one saved page as a 2× PNG. Returns the verified vault-relative image path, dimensions, byte count and warnings. Do not supply an output path.',
           parameters({ id: id('Saved deck ID.'), pageId: id('Page ID within the deck.'), theme: { type: 'string', enum: ['light', 'dark'] }, locale: { type: 'string', enum: ['zh', 'en'] } }, ['id', 'pageId']),
-          { ...write, defaultTimeoutMs: RENDER_TIMEOUT_MS + 5_000 }, (args, c) => jobs.render(c.userId, args, c.signal)),
+          { ...write, defaultTimeoutMs: MAX_RENDER_BUDGET + 5_000 }, (args, c) => jobs.render(c.userId, args, c.signal)),
       ];
 
       ctx.registerPlugin({

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { COMPONENTS, FORMATS, isId } from '../../../src/shared/deck.mjs';
+import { COMPONENTS, FORMATS, isId, renderBudget, STAGE_CODES } from '../../../src/shared/deck.mjs';
 import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng } from './store.mjs';
 
 export const WORKER_TTL_MS = 30_000;
@@ -73,7 +73,9 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
 
   function sweep(state) {
     const time = now();
-    for (const [id, worker] of state.workers) if (worker.expiresAt <= time) state.workers.delete(id);
+    // A claimed window job can block the desktop's polling loop at the permission prompt.
+    const held = new Set([...state.jobs.values()].filter(job => job.hasWindows && job.deadlineAt > time).map(job => job.owner));
+    for (const [id, worker] of state.workers) if (worker.expiresAt <= time && !held.has(id)) state.workers.delete(id);
     for (const [id, expiresAt] of state.released) if (expiresAt <= time) state.released.delete(id);
     const workers = [...state.workers.values()];
     const representative = workers.find(({ ws }) => ws.workStat) ?? workers[0];
@@ -190,11 +192,13 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     ensureUnusedOutput(ws, filename);
     const output = `${ws.workFolder}/exports/${filename}`;
     const [width, height] = FORMATS[page.format];
-    const deadlineAt = now() + timeoutMs;
+    const hasWindows = page.blocks.some(block => block.kind === 'window');
+    const budget = hasWindows ? renderBudget(page) : timeoutMs;
+    const deadlineAt = now() + budget;
     const overrides = { ...(theme === undefined ? {} : { theme }), ...(locale === undefined ? {} : { locale }) };
     return new Promise((resolve, reject) => {
-      const job = { id: jobId, ws, filename, output, deck, pageId, overrides, required, width: 2 * width, height: 2 * height, deadlineAt, resolve, reject, signal };
-      job.timer = setTimeout(() => settle(state, job, expired()), timeoutMs);
+      const job = { id: jobId, ws, filename, output, deck, pageId, overrides, required, width: 2 * width, height: 2 * height, deadlineAt, hasWindows, resolve, reject, signal };
+      job.timer = setTimeout(() => settle(state, job, expired()), budget);
       job.onAbort = () => settle(state, job, cancelled());
       state.jobs.set(job.id, job);
       signal?.addEventListener('abort', job.onAbort, { once: true });
@@ -216,11 +220,12 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   }
 
   function finish(user, body) {
-    objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error']);
+    objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error', 'code', 'blockId']);
     const worker = workerId(body.workerId);
     if (typeof body.id !== 'string' || !tokenRE.test(body.id) || typeof body.lease !== 'string' || !tokenRE.test(body.lease) || typeof body.ok !== 'boolean' ||
         (body.warnings !== undefined && (!Array.isArray(body.warnings) || body.warnings.length > 16 || body.warnings.some((w) => typeof w !== 'string' || w.length > 16_384))) ||
-        (body.error !== undefined && (typeof body.error !== 'string' || body.error.length > 16_384))) fail('invalid_finish', 'Invalid render receipt. Send JSON metadata only.');
+        (body.error !== undefined && (typeof body.error !== 'string' || body.error.length > 16_384)) ||
+        ((body.code !== undefined || body.blockId !== undefined) && (body.ok || !STAGE_CODES.includes(body.code) || !isId(body.blockId)))) fail('invalid_finish', 'Invalid render receipt. Send JSON metadata only.');
     const state = getState(user);
     if (!state) throw revoked();
     if (sweep(state).conflicted) throw conflict();
@@ -231,6 +236,14 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
       const warnings = (body.warnings ?? []).map((warning) => safeMessage(warning, ws)).filter(Boolean);
       if (!body.ok) {
         const detail = body.error ? safeMessage(body.error, ws) : '';
+        if (body.code !== undefined) {
+          const block = job.deck.pages.find(p => p.id === job.pageId).blocks.find(b => b.id === body.blockId && b.kind === 'window');
+          if (!block) fail('invalid_finish', 'The failed window block is not on the requested page.');
+          const error = new ShowcaseError(body.code, detail || `Block ${block.id}: ${body.code}`, 422);
+          error.blockId = block.id;
+          settle(state, job, error);
+          return { ok: true };
+        }
         settle(state, job, new ShowcaseError('render_failed', detail || 'The desktop could not render this page.', 422));
         return { ok: true };
       }
