@@ -295,7 +295,7 @@ async function main(opts, live) {
     check('director roster and SOUL.md seeding; design skill catalog and director visibility');
 
     if (live) {
-      await live({ run, env, profile, home: shared, vault, workPath, call, backendUrl: local(port), token, signal: stop.signal });
+      await live({ run, env, profile, home: shared, vault, workPath, call, backendUrl: local(port), cloudUrl: local(fixturePort), token, signal: stop.signal });
       return;
     }
 

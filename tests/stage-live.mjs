@@ -56,7 +56,7 @@ for line in req.results ?? [] { if let candidate = line.topCandidates(1).first {
   console.log(`PASS fixture event visible in the exported calendar: ${seen}`);
 }
 
-async function live({ run, env, profile, home, vault, workPath, call, backendUrl, token, signal }) {
+async function live({ run, env, profile, home, vault, workPath, call, backendUrl, cloudUrl, token, signal }) {
   const desktop = path.resolve(opts.genesis, 'desktop');
   const require = createRequire(path.join(desktop, 'package.json'));
   const { launch } = require('./scripts/lib/launch-electron.cjs');
@@ -64,13 +64,13 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
   const put = (dir, file, value) => fs.writeFile(path.join(dir, file), JSON.stringify(value));
   for (const dir of [profile, `${profile}-dev`]) {
     await fs.mkdir(dir, { recursive: true });
-    await put(dir, 'tangu-desktop-config.json', { mode: 'external', backendUrl, token });
+    await put(dir, 'tangu-desktop-config.json', { mode: 'external', backendUrl, cloudUrl, token });
     await put(dir, 'amadeus-config.json', { localVault: vault, lastVault: vault });
     await put(dir, 'amadeus-config.dev.json', { localVault: vault, lastVault: vault });
     await put(dir, 'startup-appearance.json', { showSplash: false });
   }
   const app = await launch({ cwd: desktop, args: [`--user-data-dir=${profile}`, '--lang=en-US', desktop],
-    env: { ...env, TANGU_BACKEND_URL: backendUrl }, timeout: 45_000 });
+    env: { ...env, TANGU_BACKEND_URL: backendUrl, TANGU_CLOUD_URL: cloudUrl }, timeout: 45_000 });
   const close = () => app.close().catch(() => {});
   signal.addEventListener('abort', close, { once: true });
   try {
