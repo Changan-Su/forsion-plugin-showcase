@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Real standalone Tangu; no existing Forsion profile, token, model or vault is ever supplied.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deck, fixturePng, modelId, scriptedModel } from './isolated-host-fixtures.mjs';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const bundleId = 'showcase';
@@ -165,6 +165,32 @@ async function copyBundle(dest) {
   }
 }
 
+// 11-26: the desktop launched by Playwright gets a mock keychain, but the demo stage it spawns does not. Under this
+// temporary HOME there is no login keychain, so the stage's safeStorage asked macOS to create one: a system keychain
+// dialog on the user's screen, and the stage hung until someone dismissed it (seven SecurityAgent launches in the
+// unified log during the 11-26 runs). Give the temporary HOME its own unlocked keychain, and refuse to launch unless
+// `security` resolves the default keychain to it and the user's real default is unchanged.
+async function throwawayKeychain(home) {
+  if (process.platform !== 'darwin') return;
+  const run = promisify(execFile);
+  const env = { PATH: '/usr/bin:/bin', HOME: home, CFFIXED_USER_HOME: home };
+  const sec = (...args) => run('/usr/bin/security', args, { env, timeout: 10_000 });
+  const realBefore = (await run('/usr/bin/security', ['default-keychain'], { timeout: 10_000 })).stdout.trim();
+  const keychain = path.join(home, 'Library', 'Keychains', 'harness.keychain');
+  await fs.mkdir(path.dirname(keychain), { recursive: true, mode: 0o700 });
+  await fs.mkdir(path.join(home, 'Library', 'Preferences'), { recursive: true, mode: 0o700 });
+  await sec('create-keychain', '-p', 'harness', keychain);
+  const file = `${keychain}-db`;
+  await sec('default-keychain', '-d', 'user', '-s', file);
+  await sec('list-keychains', '-d', 'user', '-s', file);
+  await sec('unlock-keychain', '-p', 'harness', file);
+  await sec('set-keychain-settings', file); // no auto-lock
+  const resolved = (await sec('default-keychain')).stdout.trim().replace(/^"|"$/gu, '');
+  const realAfter = (await run('/usr/bin/security', ['default-keychain'], { timeout: 10_000 })).stdout.trim();
+  assert.equal(resolved, file, 'the temporary HOME does not resolve to its own keychain; not launching (a keychain dialog would reach the user)');
+  assert.equal(realAfter, realBefore, 'setting up the temporary keychain changed the user default keychain');
+}
+
 async function main(opts, live) {
   assert.equal(process.platform, 'darwin', 'This harness requires macOS sandbox-exec; no unsandboxed fallback.');
   await fs.access(sandboxExec);
@@ -200,6 +226,7 @@ async function main(opts, live) {
       FORSION_WORKSPACE_DIR: path.join(run, 'workspace'), FORSION_TELEMETRY: '0', FORSION_CLIP_ENTRANCE: '0',
     };
     for (const dir of [tangu, plugins, workPath, profile, env.TMPDIR, env.FORSION_WORKSPACE_DIR]) await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    if (live) await throwawayKeychain(home);
     if (!opts.preflight) await copyBundle(path.join(plugins, bundleId));
     assert.deepEqual(await fs.readdir(plugins), opts.preflight ? [] : [bundleId]);
 
