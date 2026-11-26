@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
-import { COMPONENTS, FORMATS, deckFilename, validateDeck } from '../src/shared/deck.mjs';
+import { COMPONENTS, FORMATS, deckFilename, tryShotSize, validateDeck } from '../src/shared/deck.mjs';
 import { createPlugin } from '../tangu-plugins/showcase-engine/src/index.mjs';
 
 const FORMAT = '3:4';
@@ -103,7 +103,9 @@ test('registration uses scoped POST routes and plugin/local-run gates', async (t
   assert.equal(h.meta.id, 'showcase-engine');
   assert.deepEqual([...h.routes.keys()], ['/poll', '/release', '/finish']);
   assert.deepEqual(h.meta.toolProvider.tools().map(({ name }) => name), ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png', 'render_video', 'try_steps'].map((name) => `showcase_${name}`));
-  assert.equal(h.tool('save_deck').capabilities.approval, 'command');
+  // Saves and exports write only Showcase's own folder: the file-edit class, not the run-a-command class (11-26).
+  for (const name of ['save_deck', 'render_png', 'render_video']) assert.equal(h.tool(name).capabilities.approval, 'edit', name);
+  for (const name of ['components', 'list_decks', 'read_deck', 'try_steps']) assert.equal(h.tool(name).capabilities.approval, undefined, name);
   for (const context of [{ execMode: 'sandbox' }, { remote: {} }, { client: 'web/1' }, { runOrigin: 'unattended' }]) {
     assert.equal(h.tool('list_decks').isEnabledFor({}, { ...CONTEXT, ...context }), false);
     assert.equal((await h.run('list_decks', {}, context)).code, 'local_only');
@@ -446,6 +448,19 @@ test('try_steps reports each step, a failure point and the outline without savin
   assert.equal(out.steps[1].error, 'Step 2 (press) failed: nothing focused');
   assert.match(out.outline, /主页/u);
   assert.deepEqual((await h.run('list_decks')).decks.map((d) => d.id), [FIXTURE_ID], 'trying steps saves no deck');
+  // The preview is reserved at 1x and at most 1280 px wide, not as a 2x export (11-26: four 2x previews overflowed a request).
+  const [w, hgt] = tryShotSize([1696, 700]);
+  const twice = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
+  const second = h.poll().payload.job;
+  h.writeOutput(second, png(1696 * 2, 700 * 2));
+  h.finish(second, { ok: true, report: { steps: [{ step: 1, did: 'switched Space', target: 'calendar' }], outline: '' } });
+  assert.equal((await twice).code, 'png_dimensions', 'a 2x capture is not a preview');
+  const third = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
+  const job3 = h.poll().payload.job;
+  h.writeOutput(job3, png(w, hgt));
+  h.finish(job3, { ok: true, report: { steps: [{ step: 1, did: 'switched Space', target: 'calendar' }], outline: '' } });
+  const shot = await third;
+  assert.deepEqual([shot.width, shot.height], [1280, 528]);
 });
 
 test('a schema error names the field the Agent has to fix', async (t) => {
@@ -465,6 +480,10 @@ test('the not-connected error never asks the Agent to open or switch anything', 
   assert.equal(none.code, 'workspace_unavailable');
   assert.doesNotMatch(none.error, /^Open\b|open Showcase/u);
   assert.match(none.error, /Do not switch the user's Space/u);
+  // 11-26: told only to stop, the director inspected processes and plugin files and wrote a deck with write_file.
+  assert.match(none.error, /not something to debug/u);
+  assert.match(none.error, /do not write decks with other tools/u);
+  assert.match(none.error, /end your turn/u);
 });
 
 // 11-26 acceptance: a static page drawn in the stage took 51 s; the worker, silent while it worked, expired at 30 s and

@@ -79,7 +79,9 @@ export function createPlugin(options) {
         };
       }
       const read = { sideEffect: 'read', parallel: true };
-      const write = { sideEffect: 'write', approval: 'command' };
+      // Saves and exports only touch Showcase's own folder and take no path: the file-edit class (asked only in
+      // "Ask for approval"). Engines older than the 'edit' class treat it as undeclared.
+      const write = { sideEffect: 'write', approval: 'edit' };
       const tools = [
         tool('components', 'List Showcase native components, their demo data kinds, current desktop availability and export restrictions, plus the rules for stage steps. Showcase works in the background: never open or switch the user\'s Spaces or views for it.', parameters(), read,
           (_args, c) => ({ ...jobs.components(c.userId), stageGuide: STAGE_GUIDE })),
@@ -97,7 +99,7 @@ export function createPlugin(options) {
         tool('render_video', 'Record one saved shot page (kind "shot") as an MP4 of a real Forsion window acting out its steps, in a background demo stage. Returns the verified vault-relative video path, pixel size, duration and byte count.',
           parameters({ id: id('Saved deck ID.'), pageId: id('ID of a shot page within the deck.'), theme: { type: 'string', enum: ['light', 'dark'] }, locale: { type: 'string', enum: ['zh', 'en'] } }, ['id', 'pageId']),
           { ...write, defaultTimeoutMs: MAX_RENDER_BUDGET + 5_000 }, (args, c) => jobs.render(c.userId, args, c.signal, 'video')),
-        tool('try_steps', `Try stage steps without saving anything: runs setup and steps in a throwaway demo stage and returns what each step did, where it failed if it did, the outline of the final window (visible controls with references) and a screenshot path. Use it before saving a shot or window block.\n${STAGE_GUIDE}`,
+        tool('try_steps', `Try stage steps without saving anything: runs setup and steps in a throwaway demo stage and returns what each step did, where it failed if it did, the outline of the final window (visible controls with references) and a screenshot path. Use it before saving a shot or window block. The outline usually tells you whether the steps worked; the screenshot is a small preview (at most 1280 px wide). Open a screenshot only when you need to judge how it looks, not after every try: each image you view stays in the conversation and slows every later turn. If a recipe still fails after three tries, tell the user what blocks it instead of trying again.\n${STAGE_GUIDE}`,
           parameters({
             stage: { type: 'object', description: 'Same as a shot page: {fixture: "workspace", plugins: [], engine?: "none" | "scripted", clock?: "YYYY-MM-DDTHH:mm"}.' },
             setup: { type: 'array', description: 'Steps that bring the window to the starting point.', items: { type: 'object' } },

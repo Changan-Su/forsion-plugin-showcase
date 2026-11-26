@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { COMPONENTS, FORMATS, isId, isShot, renderBudget, SHOT_WINDOW, shotLength, STAGE_CODES, validateDeck } from '../../../src/shared/deck.mjs';
+import { COMPONENTS, FORMATS, isId, isShot, renderBudget, SHOT_WINDOW, shotLength, tryShotSize, STAGE_CODES, validateDeck } from '../../../src/shared/deck.mjs';
 import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng, verifyVideo } from './store.mjs';
 
 export const WORKER_TTL_MS = 30_000;
@@ -13,7 +13,7 @@ const catalog = new Map(COMPONENTS.map((component) => [component.id, component])
 const token = () => randomBytes(16).toString('hex');
 // Never tell the model to open or switch anything: on 11-25 this text made an Agent switch the user's Space.
 const noWorkspace = () => new ShowcaseError('workspace_unavailable',
-  'The Showcase desktop helper is not connected. It runs in the background while the Forsion desktop app is open on this computer with a local vault; nothing needs to be opened. Do not switch the user\'s Space or open views for it. Tell the user Showcase needs the Forsion desktop app running, then stop.', 503);
+  'The Showcase desktop helper is not connected. It runs in the background while the Forsion desktop app is open on this computer with a local vault; nothing needs to be opened. Do not switch the user\'s Space or open views for it. This is not something to debug: do not inspect processes, logs or plugin files, do not wait and retry, and do not write decks with other tools. Tell the user in one or two sentences that Showcase needs the Forsion desktop app open on this computer, then end your turn.', 503);
 const conflict = () => new ShowcaseError('workspace_conflict', 'More than one Showcase workspace is active. Keep only the intended workspace open and wait for the others to expire.', 409);
 const expired = () => new ShowcaseError('render_timeout', 'The desktop did not finish this PNG export before its deadline.', 410);
 const revoked = () => new ShowcaseError('invalid_lease', 'This render lease does not exist, has expired, or no longer belongs to this worker.', 410);
@@ -240,10 +240,10 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const jobId = token();
     const filename = `${jobId}.png`;
     ensureUnusedOutput(ws, filename, '.try');
-    const [width, height] = page.window ?? SHOT_WINDOW;
+    const [width, height] = tryShotSize(page.window);
     const budget = Math.min(300_000, 60_000 + 4_000 * (setup.length + steps.length) + shotLength(page));
     return queue(state, { id: jobId, kind: 'try', ws, folder: '.try', filename, output: `${ws.workFolder}/.try/${filename}`,
-      trial: page, overrides: {}, required: [], width: 2 * width, height: 2 * height, hasWindows: true }, budget, signal);
+      trial: page, overrides: {}, required: [], width, height, hasWindows: true }, budget, signal);
   }
 
   function release(user, body) {

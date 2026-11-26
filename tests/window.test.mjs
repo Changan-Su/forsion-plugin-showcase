@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { validateDeck } from '../src/shared/deck.mjs';
-import { createWindows, prepareWindows, shootWindow, stageWindow, windowKey } from '../src/ui/window.mjs';
+import { tryShotSize, validateDeck } from '../src/shared/deck.mjs';
+import { createWindows, prepareWindows, previewPng, shootWindow, stageWindow, windowKey } from '../src/ui/window.mjs';
 import { windowCache } from '../src/ui/workspace.mjs';
 
 const block = { id: 'calendar', kind: 'window', box: [704, 216, 1152, 768], stage: {
@@ -178,4 +178,27 @@ test('a wait step takes neither hold nor cut; trimmed clicks show at least 800 m
   assert.equal(shotShown({ action: 'click', target: 'x', hold: 100 }), 800);
   assert.equal(shotShown({ action: 'press', key: 'Enter', hold: 0 }), 300);
   assert.equal(shotShown({ action: 'press', key: 'Enter' }), 900);
+});
+
+test('try previews: at most 1280 px wide at 1x, and a capture already that size is kept as is', async () => {
+  assert.deepEqual(tryShotSize(), [1280, 800]);
+  assert.deepEqual(tryShotSize([1696, 700]), [1280, 528]);
+  assert.deepEqual(tryShotSize([800, 600]), [800, 600]);
+  const same = minimalPng(800, 600);
+  assert.deepEqual(await previewPng({ bytes: same }, [800, 600], {}), { bytes: same, width: 800, height: 600 });
+  const drawn = [];
+  let closed = false;
+  const env = {
+    createImageBitmap: async (blob) => { drawn.push(['decode', blob.type, blob.size]); return { close: () => { closed = true; } }; },
+    OffscreenCanvas: class {
+      constructor(w, h) { drawn.push(['canvas', w, h]); }
+      getContext() { return { set imageSmoothingQuality(v) { drawn.push(['quality', v]); }, drawImage: (_b, x, y, w, h) => drawn.push(['draw', x, y, w, h]) }; }
+      async convertToBlob(o) { drawn.push(['encode', o.type]); return new Blob([minimalPng(1280, 528)]); }
+    },
+  };
+  const big = minimalPng(3392, 1400);
+  const out = await previewPng({ bytes: big }, tryShotSize([1696, 700]), env);
+  assert.deepEqual([out.width, out.height], [1280, 528]);
+  assert.deepEqual(drawn, [['decode', 'image/png', big.length], ['canvas', 1280, 528], ['quality', 'high'], ['draw', 0, 0, 1280, 528], ['encode', 'image/png']]);
+  assert.equal(closed, true);
 });

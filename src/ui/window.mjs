@@ -1,4 +1,4 @@
-import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES } from '../shared/deck.mjs';
+import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES, tryShotSize } from '../shared/deck.mjs';
 import { issueText, PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
@@ -256,6 +256,21 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
   });
 }
 
+// Shrinks a stage capture (2x, or 1x on a 1x display) to the try_steps preview size the engine reserved (tryShotSize).
+export async function previewPng(image, [width, height], env = globalThis) {
+  const size = pngSize(image.bytes);
+  if (size.width === width && size.height === height) return { bytes: image.bytes, width, height };
+  const bitmap = await env.createImageBitmap(new Blob([image.bytes], { type: 'image/png' }));
+  try {
+    const canvas = new env.OffscreenCanvas(width, height);
+    const g = canvas.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(bitmap, 0, 0, width, height);
+    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), width, height };
+  } finally { bitmap.close?.(); }
+}
+
 // Runs steps without recording and reports what each did, the final outline and a screenshot (showcase_try_steps).
 export async function trySteps(ctx, windows, page, theme, locale, signal) {
   if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '试走');
@@ -275,7 +290,7 @@ export async function trySteps(ctx, windows, page, theme, locale, signal) {
         } catch (e) { error = e.message; steps.push({ step: k + 1, error: String(e.message).slice(0, 2000) }); break; }
       }
       outline = String((await stage.read()).outline ?? '').slice(0, 12_000);
-      if (!error) image = await stage.capture();
+      if (!error) image = await previewPng(await stage.capture(), tryShotSize(page.window));
     } catch (e) { if (signal?.aborted) throw e; error ??= stageFailure(e, '试走').en; }
     finally { if (stage) try { await stage.close(); } catch { /* idle stop */ } }
     return { ok: !error, steps, outline, image, error };

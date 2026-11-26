@@ -194,6 +194,14 @@ function validateWindow(b, at, base) {
 
 // A shot page is a short video of one real Forsion window acting out a flow in the demo stage (third round).
 export const SHOT_WINDOW = Object.freeze([1440, 900]);
+// A try_steps screenshot is a preview for the Agent, not an export: at most 1280 CSS px wide at 1x, so viewing it
+// adds little to the conversation (11-26: four 2x previews pushed one request past the cloud timeout).
+export const TRY_SHOT_MAX = 1280;
+export function tryShotSize(window = SHOT_WINDOW) {
+  const [w, h] = window;
+  const scale = Math.min(1, TRY_SHOT_MAX / w);
+  return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
+}
 export const MAX_SHOT_MS = 60_000;
 function validateShot(p, at) {
   fields(p, ['id', 'kind', 'theme', 'locale', 'stage', 'steps'], ['title', 'window', 'setup', 'cursor'], 'page');
