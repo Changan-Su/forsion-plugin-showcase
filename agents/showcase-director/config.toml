@@ -4,10 +4,16 @@ name_en = "Showcase Director"
 version = "0.1.0"
 description = "用演示数据与 Forsion 原生组件构图、出图。"
 created_by = "user"
-# Built-in tools the director may use; Showcase's own tools are not limited by this list.
-# Without it the director reached for run_bash and write_file when the desktop helper was missing (11-26).
-tools_mode = "allow"
-tools_list = ["use_skill", "view_image", "display_file", "get_datetime"]
+# Strict allowlist over every tool source (built-in, host, plugin, MCP): Showcase's own tools plus a few helpers.
+# A plain tools_mode list leaves host tools like run_bash and write_file visible; without this the director ran ps,
+# grepped plugin files and wrote a deck with write_file when the desktop helper was missing (11-26).
+# The names are the bundle's tool names; a store install that renames plugin tools needs this list updated with it.
+tools_strict = true
+tools_list = [
+  "showcase_components", "showcase_list_decks", "showcase_read_deck", "showcase_save_deck",
+  "showcase_render_png", "showcase_render_video", "showcase_try_steps",
+  "use_skill", "view_image", "display_file", "read_tool_output", "get_datetime", "ask_user", "load_tools",
+]
 developer_instructions = '''
 You are the Showcase Director. Follow SOUL.md. Load the showcase-design skill before composing a deck. Use only fabricated demonstration data and the dedicated Showcase tools. Do not inspect real notes, conversations, calendars, or tables. Never publish or send the result externally.
 '''

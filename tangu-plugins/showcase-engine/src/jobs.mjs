@@ -173,7 +173,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
       job.owner = id;
       job.lease = token();
       job.claimedWorkspace = ws;
-      return { job: { id: job.id, lease: job.lease, kind: job.kind, ...(job.trial ? { trial: job.trial } : { deck: job.deck, pageId: job.pageId }), ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
+      return { job: { id: job.id, lease: job.lease, kind: job.kind, ...(job.trial ? { trial: job.trial, previewSize: [job.width, job.height] } : { deck: job.deck, pageId: job.pageId }), ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
     }
     return { job: null };
   }
@@ -241,9 +241,18 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const filename = `${jobId}.png`;
     ensureUnusedOutput(ws, filename, '.try');
     const [width, height] = tryShotSize(page.window);
+    // A desktop copy from before the preview size still sends its 2x capture; accept that too (mixed versions, 11-26).
+    const legacySize = (page.window ?? SHOT_WINDOW).map((n) => 2 * n);
     const budget = Math.min(300_000, 60_000 + 4_000 * (setup.length + steps.length) + shotLength(page));
     return queue(state, { id: jobId, kind: 'try', ws, folder: '.try', filename, output: `${ws.workFolder}/.try/${filename}`,
-      trial: page, overrides: {}, required: [], width, height, hasWindows: true }, budget, signal);
+      trial: page, overrides: {}, required: [], width, height, legacySize, hasWindows: true }, budget, signal);
+  }
+
+  function verifyTryPng(ws, job) {
+    try { return verifyPng(ws, job.filename, job.width, job.height, '.try'); } catch (err) {
+      if (err?.code !== 'png_dimensions' || !job.legacySize) throw err;
+      return verifyPng(ws, job.filename, job.legacySize[0], job.legacySize[1], '.try');
+    }
   }
 
   function release(user, body) {
@@ -281,7 +290,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
         if (!body.report) fail('invalid_finish', 'A try receipt needs a report.');
         const steps = body.report.steps.map((step) => Object.fromEntries(Object.entries(step).map(([k, v]) => [k, typeof v === 'string' ? safeMessage(v, ws) : v])));
         const outline = safeMessage(body.report.outline ?? '', ws).slice(0, 12_000);
-        const shot = body.ok ? verifyPng(ws, job.filename, job.width, job.height, '.try') : null;
+        const shot = body.ok ? verifyTryPng(ws, job) : null;
         settle(state, job, null, { completed: body.ok, steps, outline, ...(body.ok ? { screenshot: job.output, width: shot.width, height: shot.height } : { error: safeMessage(body.error ?? 'The stage stopped.', ws) }) });
         return { ok: true };
       }

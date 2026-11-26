@@ -35,6 +35,8 @@ async function render(ctx, windows, options, ws, output, signal, deadlineAt) {
 }
 
 const HEARTBEAT_MS = 5000;
+// The try preview size the engine reserved; undefined from an older engine, which wants the capture as it is.
+const previewSize = (v) => Array.isArray(v) && v.length === 2 && v.every((n) => Number.isInteger(n) && n > 0 && n <= 4096) ? v : undefined;
 function pollEngine(ctx, windows) {
   let current;
   const request = (path, body, signal) => ctx.tangu.request('showcase-engine', path, { method: 'POST', body, signal });
@@ -61,7 +63,8 @@ function pollEngine(ctx, windows) {
           const page = validateDeck({ version: 1, id: 'try', title: 'try', data: {}, pages: [job.trial] }).pages[0];
           if (!sane || job.deadlineAt - Date.now() > MAX_RENDER_BUDGET + 5000 || job.output !== tryPath(ws, job.id)) throw new Error('Invalid try task or workspace changed');
           const run = signal();
-          const out = await trySteps(ctx, windows, page, page.theme, page.locale, run);
+          // Shrink only when the engine reserved a preview size; an older engine still expects the 2x capture.
+          const out = await trySteps(ctx, windows, page, page.theme, page.locale, run, previewSize(job.previewSize));
           if (out.ok) await writePng(ctx, ws, job.output, out.image, { signal: run, deadlineAt: job.deadlineAt, folder: '.try' });
           Object.assign(r, { ok: out.ok, report: { steps: out.steps, outline: out.outline }, ...(out.ok ? {} : { error: out.error }) });
         } else {

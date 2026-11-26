@@ -24,7 +24,7 @@ function deck({ title = 'Demo', format = FORMAT, component, id = FIXTURE_ID } = 
   return validateDeck({ version: 1, id, title: { en: title, zh: '示例' }, data, pages: [{ id: PAGE, format, theme: 'light', locale: 'en', blocks }] });
 }
 
-function harness(t, options) {
+function harness(t, options, host = { toolCapabilities: { approvalEdit: true } }) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-engine-test-')));
   const vault = fs.mkdirSync(path.join(tmp, 'vault'), { recursive: true });
   assert.ok(vault);
@@ -33,6 +33,7 @@ function harness(t, options) {
   let meta;
   let enabled = true;
   plugin.activate({
+    ...host,
     sdk: { pluginStore: { isPluginEnabledSync: (id) => enabled && id === 'showcase-engine' } },
     registerPlugin(value) { meta = value; },
     registerScopedRoutes(mount) { mount({ post: (p, fn) => routes.set(p, fn) }); },
@@ -106,6 +107,9 @@ test('registration uses scoped POST routes and plugin/local-run gates', async (t
   // Saves and exports write only Showcase's own folder: the file-edit class, not the run-a-command class (11-26).
   for (const name of ['save_deck', 'render_png', 'render_video']) assert.equal(h.tool(name).capabilities.approval, 'edit', name);
   for (const name of ['components', 'list_decks', 'read_deck', 'try_steps']) assert.equal(h.tool(name).capabilities.approval, undefined, name);
+  // An engine without the 'edit' class would never ask for it, so there the writes stay in the command class.
+  const old = harness(t, undefined, {});
+  for (const name of ['save_deck', 'render_png', 'render_video']) assert.equal(old.tool(name).capabilities.approval, 'command', name);
   for (const context of [{ execMode: 'sandbox' }, { remote: {} }, { client: 'web/1' }, { runOrigin: 'unattended' }]) {
     assert.equal(h.tool('list_decks').isEnabledFor({}, { ...CONTEXT, ...context }), false);
     assert.equal((await h.run('list_decks', {}, context)).code, 'local_only');
@@ -450,11 +454,18 @@ test('try_steps reports each step, a failure point and the outline without savin
   assert.deepEqual((await h.run('list_decks')).decks.map((d) => d.id), [FIXTURE_ID], 'trying steps saves no deck');
   // The preview is reserved at 1x and at most 1280 px wide, not as a 2x export (11-26: four 2x previews overflowed a request).
   const [w, hgt] = tryShotSize([1696, 700]);
-  const twice = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
+  const odd = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
   const second = h.poll().payload.job;
-  h.writeOutput(second, png(1696 * 2, 700 * 2));
+  assert.deepEqual(second.previewSize, [w, hgt], 'the desktop is told which size to send');
+  h.writeOutput(second, png(1696, 700));
   h.finish(second, { ok: true, report: { steps: [{ step: 1, did: 'switched Space', target: 'calendar' }], outline: '' } });
-  assert.equal((await twice).code, 'png_dimensions', 'a 2x capture is not a preview');
+  assert.equal((await odd).code, 'png_dimensions', 'neither the preview nor the legacy 2x size');
+  // A desktop copy from before the preview size still sends the 2x capture: accepted, reported at its real size.
+  const legacy = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
+  const old = h.poll().payload.job;
+  h.writeOutput(old, png(1696 * 2, 700 * 2));
+  h.finish(old, { ok: true, report: { steps: [{ step: 1, did: 'switched Space', target: 'calendar' }], outline: '' } });
+  assert.deepEqual([(await legacy).width, (await legacy).height], [3392, 1400]);
   const third = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }], window: [1696, 700] });
   const job3 = h.poll().payload.job;
   h.writeOutput(job3, png(w, hgt));

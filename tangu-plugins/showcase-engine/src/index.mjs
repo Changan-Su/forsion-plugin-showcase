@@ -80,8 +80,8 @@ export function createPlugin(options) {
       }
       const read = { sideEffect: 'read', parallel: true };
       // Saves and exports only touch Showcase's own folder and take no path: the file-edit class (asked only in
-      // "Ask for approval"). Engines older than the 'edit' class treat it as undeclared.
-      const write = { sideEffect: 'write', approval: 'edit' };
+      // "Ask for approval"). An engine without that class would treat 'edit' as never asked, so there we keep 'command'.
+      const write = { sideEffect: 'write', approval: ctx?.toolCapabilities?.approvalEdit ? 'edit' : 'command' };
       const tools = [
         tool('components', 'List Showcase native components, their demo data kinds, current desktop availability and export restrictions, plus the rules for stage steps. Showcase works in the background: never open or switch the user\'s Spaces or views for it.', parameters(), read,
           (_args, c) => ({ ...jobs.components(c.userId), stageGuide: STAGE_GUIDE })),

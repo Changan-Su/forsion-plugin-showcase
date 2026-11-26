@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { tryShotSize, validateDeck } from '../src/shared/deck.mjs';
-import { createWindows, prepareWindows, previewPng, shootWindow, stageWindow, windowKey } from '../src/ui/window.mjs';
+import { createWindows, prepareWindows, previewPng, shootWindow, stageWindow, trySteps, windowKey } from '../src/ui/window.mjs';
 import { windowCache } from '../src/ui/workspace.mjs';
 
 const block = { id: 'calendar', kind: 'window', box: [704, 216, 1152, 768], stage: {
@@ -201,4 +201,24 @@ test('try previews: at most 1280 px wide at 1x, and a capture already that size 
   assert.deepEqual([out.width, out.height], [1280, 528]);
   assert.deepEqual(drawn, [['decode', 'image/png', big.length], ['canvas', 1280, 528], ['quality', 'high'], ['draw', 0, 0, 1280, 528], ['encode', 'image/png']]);
   assert.equal(closed, true);
+});
+
+test('try steps shrink the capture only when the engine reserved a preview size', async () => {
+  const trial = validateDeck({ version: 1, id: 'try', title: 'try', data: {}, pages: [{ id: 'try', kind: 'shot', theme: 'light', locale: 'en',
+    stage: { fixture: 'workspace', plugins: [] }, setup: [], steps: [{ action: 'space', id: 'calendar' }], window: [800, 500] }] }).pages[0];
+  const ctx = { stage: { open: async (options) => ({
+    space: () => {}, read: async () => ({ outline: '[e1] main' }), close: () => {},
+    capture: async () => ({ bytes: minimalPng(options.window[0] * 2, options.window[1] * 2) }),
+  }) } };
+  // An older engine sends no preview size and verifies the 2x capture as it is.
+  const old = await trySteps(ctx, createWindows(ctx), trial, 'light', 'en');
+  assert.equal(old.ok, true, old.error);
+  assert.deepEqual([old.image.bytes.readUInt32BE(16), old.image.bytes.readUInt32BE(20)], [1600, 1000]);
+  // With a preview size it already matches: the 1x capture at that size is passed through without decoding.
+  const ctx1x = { stage: { open: async (options) => ({
+    space: () => {}, read: async () => ({ outline: '' }), close: () => {},
+    capture: async () => ({ bytes: minimalPng(options.window[0], options.window[1]) }),
+  }) } };
+  const fresh = await trySteps(ctx1x, createWindows(ctx1x), trial, 'light', 'en', undefined, [800, 500]);
+  assert.deepEqual([fresh.image.width, fresh.image.height], [800, 500]);
 });

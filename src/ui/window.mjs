@@ -1,4 +1,4 @@
-import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES, tryShotSize } from '../shared/deck.mjs';
+import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES } from '../shared/deck.mjs';
 import { issueText, PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
@@ -272,7 +272,7 @@ export async function previewPng(image, [width, height], env = globalThis) {
 }
 
 // Runs steps without recording and reports what each did, the final outline and a screenshot (showcase_try_steps).
-export async function trySteps(ctx, windows, page, theme, locale, signal) {
+export async function trySteps(ctx, windows, page, theme, locale, signal, previewSize) {
   if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '试走');
   return windows.serial(async () => {
     const steps = [];
@@ -290,7 +290,7 @@ export async function trySteps(ctx, windows, page, theme, locale, signal) {
         } catch (e) { error = e.message; steps.push({ step: k + 1, error: String(e.message).slice(0, 2000) }); break; }
       }
       outline = String((await stage.read()).outline ?? '').slice(0, 12_000);
-      if (!error) image = await previewPng(await stage.capture(), tryShotSize(page.window));
+      if (!error) { const raw = await stage.capture(); image = previewSize ? await previewPng(raw, previewSize) : raw; }
     } catch (e) { if (signal?.aborted) throw e; error ??= stageFailure(e, '试走').en; }
     finally { if (stage) try { await stage.close(); } catch { /* idle stop */ } }
     return { ok: !error, steps, outline, image, error };
