@@ -149,7 +149,11 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
         const png = await fs.readFile(path.join(workPath, 'exports', path.basename(r.path)));
         assert.deepEqual(pngSize(png), { width: r.width, height: r.height });
         await fs.writeFile(path.join(out, `background-${page.id}.png`), png, { flag: 'wx' });
-        note(`render ${page.id} while minimized`, { ok: true, ms, size: `${r.width}x${r.height}` });
+        // file is the absolute path an Agent hands to view_image / display_file (11-26).
+        const fileOk = typeof r.file === 'string' && (await fs.readFile(r.file)).equals(png);
+        note(`render ${page.id} while minimized`, { ok: true, ms, size: `${r.width}x${r.height}`, warnings: r.warnings, fileOk });
+        results[`warnings-${page.id}`] = r.warnings ?? [];
+        results[`file-${page.id}`] = fileOk;
       } else note(`render ${page.id} while minimized`, { ok: false, ms, code: r.code, error: r.error });
       results[`render-${page.id}`] = r.ok === true;
     }
@@ -180,6 +184,9 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     ['no stage prompt for a returning user', results.prompts === 0],
     ['the window stays minimized and unfocused', results.stayedMinimized === true],
     ['no tool error asks to open or switch a Space', results.toolHintsSpace !== true],
+    // The headlines fit their blocks; a warning here is the 11-26 line-height false positive.
+    ['no text-clipped warning on headlines that fit', ['static', 'window'].every((id) => !(results[`warnings-${id}`] ?? ['missing']).some((w) => w.startsWith('text-clipped:')))],
+    ['the result carries an absolute file that holds the PNG', results['file-static'] === true && results['file-window'] === true],
   ];
   console.log('\nTargets:');
   for (const [what, ok] of targets) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`);

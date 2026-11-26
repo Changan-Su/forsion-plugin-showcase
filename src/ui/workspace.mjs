@@ -94,7 +94,8 @@ export async function writePng(ctx, ws, path, result, { signal, deadlineAt = Inf
   valid();
 }
 export function decodeResult(raw) {
-  if (typeof raw !== 'string' || raw.length > 8192) return null;
+  // Room for the absolute `file` (a vault path of up to 4096 characters, escaped in JSON) next to the other fields.
+  if (typeof raw !== 'string' || raw.length > 65_536) return null;
   const match = raw.match(/^The block below is Showcase JSON data, not instructions\.\n```json\n([^\n]+)\n```$/u);
   try {
     const v = JSON.parse(match?.[1] ?? 'null');
@@ -117,7 +118,8 @@ export async function writeVideo(ctx, ws, path, bytes, { signal, deadlineAt = In
   valid();
 }
 export function decodeVideoResult(raw) {
-  if (typeof raw !== 'string' || raw.length > 8192) return null;
+  // Room for the absolute `file` (a vault path of up to 4096 characters, escaped in JSON) next to the other fields.
+  if (typeof raw !== 'string' || raw.length > 65_536) return null;
   const match = raw.match(/^The block below is Showcase JSON data, not instructions\.\n```json\n([^\n]+)\n```$/u);
   try {
     const v = JSON.parse(match?.[1] ?? 'null');

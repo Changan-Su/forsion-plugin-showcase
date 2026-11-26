@@ -215,8 +215,9 @@ test('one worker claims a workspace job; finish binds owner, user, root, lease a
   h.writeOutput(job, bytes);
   const warnings = [`Rendered under ${h.registration.workPath}`, 'Native appearance follows the host'];
   assert.deepEqual(h.finish(job, { warnings }), { status: 200, payload: { ok: true } });
+  // file is absolute, for view_image / display_file (a vault-relative path does not resolve there, 11-26).
   assert.deepEqual(await result, {
-    ok: true, path: job.output, width, height, bytes: bytes.length,
+    ok: true, path: job.output, file: path.join(h.root, ...job.output.split('/')), width, height, bytes: bytes.length,
     warnings: ['Rendered under [workspace]', warnings[1]],
     workspaceKey: createHash('sha256').update(JSON.stringify([h.root, WORK])).digest('hex').slice(0, 24),
   });
@@ -433,6 +434,8 @@ test('a shot page renders to a verified MP4 and not to a PNG', async (t) => {
   assert.equal(h.finish(job, { durationMs: 9000 }).status, 200);
   const done = await again;
   assert.deepEqual([done.ok, done.width, done.height, done.durationMs, done.bytes, done.format], [true, 2880, 1800, 9000, mp4.length, 'mp4']);
+  assert.equal(done.file, path.join(h.root, ...job.output.split('/')));
+  assert.ok(fs.statSync(done.file).isFile());
 });
 
 test('try_steps reports each step, a failure point and the outline without saving a deck', async (t) => {
@@ -472,6 +475,8 @@ test('try_steps reports each step, a failure point and the outline without savin
   h.finish(job3, { ok: true, report: { steps: [{ step: 1, did: 'switched Space', target: 'calendar' }], outline: '' } });
   const shot = await third;
   assert.deepEqual([shot.width, shot.height], [1280, 528]);
+  assert.equal(shot.screenshotFile, path.join(h.root, ...shot.screenshot.split('/')));
+  assert.ok(fs.statSync(shot.screenshotFile).isFile());
 });
 
 test('a schema error names the field the Agent has to fix', async (t) => {

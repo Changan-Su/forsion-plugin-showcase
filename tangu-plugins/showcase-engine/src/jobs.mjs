@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { COMPONENTS, FORMATS, isId, isShot, renderBudget, SHOT_WINDOW, shotLength, tryShotSize, STAGE_CODES, validateDeck } from '../../../src/shared/deck.mjs';
 import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng, verifyVideo } from './store.mjs';
 
@@ -47,6 +48,11 @@ export function workspaceKey(ws) {
   // byte-for-byte in sync with the desktop's SHA-256 of the host workspace snapshot.
   return createHash('sha256').update(JSON.stringify([ws.root, ws.workFolder])).digest('hex').slice(0, 24);
 }
+
+// The output's absolute path, for view_image / display_file: they resolve a relative path against the session's
+// working directory, not the vault, so the vault-relative `path` alone came back "file not found" (11-26 daily run).
+// The model already has the vault path from the app's context; error text from the desktop stays scrubbed below.
+const outputFile = (ws, rel) => path.join(ws.reportedRoot, ...rel.split('/'));
 
 function safeMessage(message, ws) {
   let text = message.slice(0, 16_384);
@@ -291,7 +297,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
         const steps = body.report.steps.map((step) => Object.fromEntries(Object.entries(step).map(([k, v]) => [k, typeof v === 'string' ? safeMessage(v, ws) : v])));
         const outline = safeMessage(body.report.outline ?? '', ws).slice(0, 12_000);
         const shot = body.ok ? verifyTryPng(ws, job) : null;
-        settle(state, job, null, { completed: body.ok, steps, outline, ...(body.ok ? { screenshot: job.output, width: shot.width, height: shot.height } : { error: safeMessage(body.error ?? 'The stage stopped.', ws) }) });
+        settle(state, job, null, { completed: body.ok, steps, outline, ...(body.ok ? { screenshot: job.output, screenshotFile: outputFile(ws, job.output), width: shot.width, height: shot.height } : { error: safeMessage(body.error ?? 'The stage stopped.', ws) }) });
         return { ok: true };
       }
       if (!body.ok) {
@@ -311,12 +317,12 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
         if (body.durationMs === undefined) fail('invalid_finish', 'A video receipt needs its duration.');
         const video = verifyVideo(ws, job.filename);
         if (job.deadlineAt <= now()) throw expired();
-        settle(state, job, null, { ok: true, path: job.output, width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings, workspaceKey: workspaceKey(ws) });
+        settle(state, job, null, { ok: true, path: job.output, file: outputFile(ws, job.output), width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings, workspaceKey: workspaceKey(ws) });
         return { ok: true };
       }
       const png = verifyPng(ws, job.filename, job.width, job.height);
       if (job.deadlineAt <= now()) throw expired();
-      settle(state, job, null, { ok: true, path: job.output, ...png, warnings, workspaceKey: workspaceKey(ws) });
+      settle(state, job, null, { ok: true, path: job.output, file: outputFile(ws, job.output), ...png, warnings, workspaceKey: workspaceKey(ws) });
       return { ok: true };
     } catch (error) {
       settle(state, job, error);

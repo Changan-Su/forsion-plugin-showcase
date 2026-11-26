@@ -222,3 +222,17 @@ test('try steps shrink the capture only when the engine reserved a preview size'
   const fresh = await trySteps(ctx1x, createWindows(ctx1x), trial, 'light', 'en', undefined, [800, 500]);
   assert.deepEqual([fresh.image.width, fresh.image.height], [800, 500]);
 });
+
+test('a result card still decodes with the longest escaped absolute path', async () => {
+  const { armor } = await import('../tangu-plugins/showcase-engine/src/index.mjs');
+  const { decodeResult, decodeVideoResult } = await import('../src/ui/workspace.mjs');
+  // Worst case: a 4096-character vault root and a 1024-character work folder made of backticks, which the engine
+  // escapes as ` (six characters each), in both `path` and `file`.
+  const folder = '`'.repeat(1024), root = `/${'`'.repeat(4095)}`;
+  const path = `${folder}/exports/deck-page-${'a'.repeat(32)}.png`;
+  const png = { ok: true, path, file: `${root}/${path}`, width: 3840, height: 2160, bytes: 4096, warnings: [], workspaceKey: 'a'.repeat(24) };
+  assert.ok(armor(png).length > 32_768);
+  assert.equal(decodeResult(armor(png))?.file, png.file);
+  const mp4 = { ...png, path: path.replace(/png$/u, 'mp4'), file: `${root}/${path.replace(/png$/u, 'mp4')}`, width: 2880, height: 1800, durationMs: 9000, format: 'mp4' };
+  assert.equal(decodeVideoResult(armor(mp4))?.file, mp4.file);
+});
