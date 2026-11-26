@@ -12,12 +12,14 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { pngSize } from '../src/shared/deck.mjs';
 import { runIsolated } from './isolated-host.mjs';
 import { launchDesktop } from './live-desktop.mjs';
 
+const exec = promisify(execFile);
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const opts = parseArgs({ options: {
   genesis: { type: 'string', default: path.resolve(repo, '../../.worktrees/genesis-plugin-stage') },
@@ -50,7 +52,8 @@ const deck = {
       stage: { fixture: 'workspace', plugins: ['forsion-calendar'], engine: 'scripted', clock: '2026-11-20T10:00' },
       setup: [{ action: 'space', id: 'amadeus' }, { action: 'press', key: 'Mod+P' }, { action: 'type', text: 'Launch brief' }, { action: 'press', key: 'Enter' }],
       steps: [
-        { action: 'click', target: 'See Storyboard and Asset checklist.' }, { action: 'press', key: 'End' }, { action: 'press', key: 'Enter' },
+        // cut: moving the caret is left out of the video on hosts that can pause a recording (2026-11-26+).
+        { action: 'click', target: 'See Storyboard and Asset checklist.' }, { action: 'press', key: 'End', cut: true, hold: 0 }, { action: 'press', key: 'Enter' },
         { action: 'type', text: 'Confirm the release notes before Friday.', append: true, hold: 400 },
         { action: 'type', text: ' /加入待办', append: true, hold: 900 },
         { action: 'press', key: 'Enter', hold: 900 },
@@ -127,7 +130,10 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
         const r = (await call('showcase_render_video', { id: deck.id, pageId: page.id })).value;
         if (r.ok) {
           await fs.copyFile(path.join(workPath, 'exports', path.basename(r.path)), path.join(out, `background-${page.id}.mp4`));
-          note(`record ${page.id} while minimized`, { ok: true, ms: Date.now() - started, size: `${r.width}x${r.height}`, durationMs: r.durationMs, bytes: r.bytes });
+          const clip = path.join(out, `background-${page.id}.mp4`);
+          let probe = null;
+          try { probe = (await exec('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames:format=duration', '-of', 'json', clip])).stdout; } catch { /* no ffprobe */ }
+          note(`record ${page.id} while minimized`, { ok: true, ms: Date.now() - started, size: `${r.width}x${r.height}`, durationMs: r.durationMs, bytes: r.bytes, ffprobe: probe && JSON.parse(probe) });
         } else note(`record ${page.id} while minimized`, { ok: false, ms: Date.now() - started, code: r.code, error: r.error });
         results[`render-${page.id}`] = r.ok === true;
         continue;

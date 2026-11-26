@@ -84,8 +84,10 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
 
   function sweep(state) {
     const time = now();
-    // A claimed window job can block the desktop's polling loop at the permission prompt.
-    const held = new Set([...state.jobs.values()].filter(job => job.hasWindows && job.deadlineAt > time).map(job => job.owner));
+    // Every job runs in the demo stage now (about a minute per page, and the first use waits at a permission prompt), so
+    // a worker holding any claimed job stays registered until that job's deadline; the desktop also keeps polling
+    // with hold: true while it works.
+    const held = new Set([...state.jobs.values()].filter(job => job.owner && job.deadlineAt > time).map(job => job.owner));
     for (const [id, worker] of state.workers) if (worker.expiresAt <= time && !held.has(id)) state.workers.delete(id);
     for (const [id, expiresAt] of state.released) if (expiresAt <= time) state.released.delete(id);
     const workers = [...state.workers.values()];
@@ -140,7 +142,8 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   }
 
   function poll(user, body) {
-    objectArgs(body, ['root', 'workFolder', 'workPath', 'workerId', 'components']);
+    objectArgs(body, ['root', 'workFolder', 'workPath', 'workerId', 'components', 'hold']);
+    if (body.hold !== undefined && body.hold !== true) fail('invalid_arguments', 'hold must be true when present.');
     const id = workerId(body.workerId);
     if (!Array.isArray(body.components) || body.components.length > 64 || body.components.some((id) => !isId(id))) {
       fail('invalid_components', 'The desktop must report an array of component IDs.');
@@ -157,7 +160,8 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const have = new Set(body.components.filter((id) => catalog.get(id)?.export !== 'unavailable' && catalog.has(id)));
     state.workers.set(id, { ws, have, expiresAt: now() + workerTtlMs });
     if (sweep(state).conflicted) throw conflict(); // Keep both heartbeats so tool calls also fail closed.
-    if ([...state.jobs.values()].some((job) => job.owner === id)) return { job: null };
+    // hold: a heartbeat from a worker that is busy; never hand it a job (its answer is not read).
+    if (body.hold || [...state.jobs.values()].some((job) => job.owner === id)) return { job: null };
     for (const job of state.jobs.values()) {
       if (job.owner || !sameWorkspace(job.ws, ws) || !job.required.every((id) => have.has(id))) continue;
       try {

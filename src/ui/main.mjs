@@ -34,6 +34,7 @@ async function render(ctx, windows, options, ws, output, signal, deadlineAt) {
   return png;
 }
 
+const HEARTBEAT_MS = 5000;
 function pollEngine(ctx, windows) {
   let current;
   const request = (path, body, signal) => ctx.tangu.request('showcase-engine', path, { method: 'POST', body, signal });
@@ -47,6 +48,11 @@ function pollEngine(ctx, windows) {
       worker.idle = 0;
       if (!job || controller.signal.aborted) return;
       const r = { workerId, id: job.id, lease: job.lease, root: ws.root, workFolder: ws.workFolder };
+      // The engine drops a worker that has not polled for 30 s, and a page drawn in the stage takes about a minute. Keep
+      // polling while the job runs; hold: true makes the engine renew the worker without handing it another job.
+      const beat = setInterval(() => {
+        if (!controller.signal.aborted) request('/poll', { ...ws, workerId, components: availableComponents(ctx), hold: true }, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)])).catch(() => {});
+      }, HEARTBEAT_MS);
       try {
         const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
         const sane = Number.isFinite(job.deadlineAt) && job.deadlineAt > Date.now() && same(ws, snapshot(ctx)) &&
@@ -76,7 +82,7 @@ function pollEngine(ctx, windows) {
       } catch (err) {
         Object.assign(r, { ok: false, error: err?.en ?? 'The desktop could not export this page. Check the active vault and native blocks.' });
         if (STAGE_CODES.includes(err?.code) && isId(err.blockId)) Object.assign(r, { code: err.code, blockId: err.blockId });
-      }
+      } finally { clearInterval(beat); }
       if (!controller.signal.aborted) await request('/finish', r, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
     } catch { interval = Math.min(10_000, 1500 * 2 ** Math.min(++worker.idle, 3)); }
     finally { if (!controller.signal.aborted) worker.timer = setTimeout(() => void tick(worker), interval); }

@@ -466,3 +466,26 @@ test('the not-connected error never asks the Agent to open or switch anything', 
   assert.doesNotMatch(none.error, /^Open\b|open Showcase/u);
   assert.match(none.error, /Do not switch the user's Space/u);
 });
+
+// 11-26 acceptance: a static page drawn in the stage took 51 s; the worker, silent while it worked, expired at 30 s and
+// the job failed with workspace_changed. A claimed job now keeps its worker, and busy heartbeats never get a job.
+test('a claimed static job keeps its worker past the TTL; hold heartbeats renew without claiming', async (t) => {
+  let now = 1000;
+  const h = harness(t, { now: () => now });
+  await seed(h);
+  const { job, result } = start(h);
+  now += 45_000; // no idle polls: the desktop is inside the job
+  assert.equal((await h.run('components', {})).workspaceActive, true);
+  const queued = h.run('render_png', invokeRender);
+  assert.deepEqual(h.poll({ hold: true }).payload, { job: null });
+  assert.equal(h.poll({ hold: 'yes' }).status, 400);
+  h.writeOutput(job, png(...FORMATS[FORMAT].map((n) => n * 2)));
+  assert.equal(h.finish(job).status, 200);
+  assert.equal((await result).ok, true);
+  assert.deepEqual(h.poll({ hold: true }).payload, { job: null }); // free now, but a heartbeat still claims nothing
+  const next = h.poll().payload.job;
+  assert.ok(next, 'the regular poll claims the queued job');
+  h.writeOutput(next, png(...FORMATS[FORMAT].map((n) => n * 2)));
+  assert.equal(h.finish(next).status, 200);
+  assert.equal((await queued).ok, true);
+});
