@@ -1,5 +1,5 @@
-import { FORMATS, pngSize, SHOT_WINDOW, shotHold, STAGE_CODES } from '../shared/deck.mjs';
-import { PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
+import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES } from '../shared/deck.mjs';
+import { issueText, PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
 const canStage = ctx => typeof ctx.stage?.open === 'function';
@@ -132,8 +132,10 @@ export async function prepareWindows(windows, page, theme, locale, cache, option
 
 function pageError(report) {
   const issue = report?.issues?.[0];
-  const en = report?.issues?.map(i => i.en).join('; ') || report?.error || 'The stage could not draw this page.';
-  const zh = report?.issues?.map(i => i.zh).join('；') || report?.error || '舞台没能画出这一页。';
+  const texts = (report?.issues ?? []).map(issueText);
+  const more = report?.more ? [` (+${report.more})`, `（另有 ${report.more} 条）`] : ['', ''];
+  const en = texts.length ? texts.map(t => t.en).join('; ') + more[0] : report?.error || 'The stage could not draw this page.';
+  const zh = texts.length ? texts.map(t => t.zh).join('；') + more[1] : report?.error || '舞台没能画出这一页。';
   return Object.assign(new Error(en), { en, zh, ...(issue?.code === 'error' && issue.id ? { code: 'error', blockId: issue.id } : {}) });
 }
 
@@ -156,7 +158,8 @@ export async function presentPage(ctx, windows, { deck, page, theme, locale, sho
       check(signal);
       const image = await stage.capture({ selector: '.sc-present > .sc-stage' });
       if (image.width !== width * 2 || image.height !== height * 2 || !image.bytes?.length) throw new Error(`The stage returned a ${image.width} × ${image.height} image instead of ${width * 2} × ${height * 2}.`);
-      result = { bytes: image.bytes, width: image.width, height: image.height, warnings: report.warnings ?? [] };
+      const warnings = [...(report.warnings ?? []), ...(report.more ? [`more-layout-warnings:${report.more}`] : [])];
+      result = { bytes: image.bytes, width: image.width, height: image.height, warnings };
     } catch (error) { failure = error; }
     finally { if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ } }
     if (failure) {
@@ -202,7 +205,9 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
   return windows.serial(async () => {
     let stage, rec, failure, result;
     try {
+      signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
       stage = await openFor(ctx, page, theme, locale);
+      signal?.throwIfAborted();
       for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal); }
       rec = await stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' });
       // Hosts that can pause a recording (2026-11-26+) show each step for its hold and cut the rest of the stage's
@@ -226,7 +231,7 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
         let acted = false;
         const acting = act(stage, step, i + 1, signal);
         acting.then(() => { acted = true; }, () => { acted = true; });
-        await pause(shotHold(step), signal);
+        await pause(shotShown(step), signal);
         if (acted) { await acting; continue; }
         await rec.pause();
         await acting; // a failure leaves the recording paused; the finally below stops it
@@ -235,10 +240,15 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
       await pause(1200, signal);
       const video = await rec.stop(); rec = null;
       if (!video?.bytes?.length) throw new Error('The stage returned an empty recording.');
+      // Saved as .mp4: a host that can only encode WebM falls back to it, so refuse rather than mislabel the file.
+      if (!/^video\/mp4\b/u.test(video.mime ?? '')) throw new Error(`This Forsion recorded ${video.mime || 'an unknown format'}, not MP4.`);
+      // The host stops a recording at 120 s and still returns it; a clip that long lost its end.
+      if (video.durationMs >= 119_000) throw new Error('The recording reached the 120-second limit and lost its end. Split the shot.');
       result = video;
     } catch (error) { failure = error; }
     finally {
-      if (rec) try { await rec.stop(); } catch { /* closing the stage ends it too */ }
+      // Bounded: a stalled stop must not keep the stage (and the stage lock) for the host's 90-second timeout.
+      if (rec) try { await Promise.race([rec.stop(), new Promise((r) => setTimeout(r, 5000))]); } catch { /* closing the stage ends it too */ }
       if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ }
     }
     if (failure) throw stageFailure(failure, '录像');
@@ -253,7 +263,9 @@ export async function trySteps(ctx, windows, page, theme, locale, signal) {
     const steps = [];
     let stage, error, outline = '', image;
     try {
+      signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
       stage = await openFor(ctx, page, theme, locale);
+      signal?.throwIfAborted();
       const all = [...(page.setup ?? []).map((s, i) => [s, `setup ${i + 1}`]), ...page.steps.map((s, i) => [s, i + 1])];
       for (const [k, [step, n]] of all.entries()) {
         signal?.throwIfAborted();

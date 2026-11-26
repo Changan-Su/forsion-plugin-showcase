@@ -172,7 +172,8 @@ function validateSteps(steps, at, max, shot = false) {
         break;
       case 'wait':
         need(shot, spot, 'wait is only for shot pages');
-        fields(step, ['action', 'ms'], ['cut'], spot); number(step.ms, 100, 10_000, spot); break;
+        // A wait only lingers; leaving it out of the video means not writing it.
+        fields(step, ['action', 'ms'], [], spot); number(step.ms, 100, 10_000, spot); break;
       default: throw new Error(`${spot}: unknown stage action`);
     }
     if (Object.hasOwn(step, 'hold')) number(step.hold, 0, 5000, `${spot}.hold`);
@@ -212,6 +213,10 @@ function validateShot(p, at) {
 export const isShot = (page) => page?.kind === 'shot';
 // Default 900 ms: a click needs about that long for the pointer to glide over and the click ring to fade.
 export const shotHold = (step) => step.hold ?? (step.action === 'wait' ? 0 : 900);
+// Where the host can pause, the recording pauses this long after a step starts. The hold timer starts when the step is
+// sent, before the stage acts, so a short hold could cut the action itself: a click shows at least 800 ms (pointer glide
+// + click ring), other steps 300 ms.
+export const shotShown = (step) => Math.max(shotHold(step), step.action === 'click' ? 800 : 300);
 // The planned lingering time (holds + waits), not the time the stage takes to act.
 export const shotLength = (page) => page.steps.reduce((ms, s) => ms + shotHold(s) + (s.action === 'wait' ? s.ms : 0), 1200);
 

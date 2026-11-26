@@ -137,3 +137,45 @@ test('bundled fixture supplies invented classic calendar rows and scripted chat'
   assert.equal(calendar.rows.find(r => r.cells.name === 'Launch review').cells.date, '2026-11-20T14:00/2026-11-20T15:00');
   assert((await load('engine.json')).runs[0].events.some(event => event.type === 'token'));
 });
+
+// 11-26 Codex review: the host relays a command's error in at most 300 characters, so the stage copy's report must fit.
+test('present reports fit the 300-character relay and still parse', async () => {
+  const { fitReport, issueText, readReport, REPORT } = await import('../src/ui/present.mjs');
+  const id = (n) => `block-${String(n).padStart(2, '0')}-${'x'.repeat(52)}`;
+  const ok = fitReport({ ok: true, width: 1920, height: 1080, warnings: [`overlap:${id(1)}:${id(2)}`, `overlap:${id(3)}:${id(4)}`, `text-clipped:${id(5)}`] });
+  const relayed = `stage command failed: ${REPORT}${JSON.stringify(ok)}`.slice(0, 300);
+  const back = readReport(new Error(relayed));
+  assert.equal(back.ok, true);
+  assert.equal(back.width, 1920);
+  assert.equal(back.warnings.length + back.more, 3);
+  const bad = fitReport({ ok: false, issues: [1, 2, 3, 4].map((n) => ({ id: id(n), code: 'cropped' })) });
+  const failed = readReport(new Error(`${REPORT}${JSON.stringify(bad)}`.slice(0, 300)));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.issues[0].code, 'cropped');
+  assert.equal(failed.issues.length + failed.more, 4);
+  assert.match(issueText(failed.issues[0]).en, /clipped/u);
+  assert.deepEqual(readReport(new Error(`${REPORT}{"ok":true,"wid`)), { ok: false, error: 'The stage report was cut off.' });
+});
+
+test('a demo stage is recognised by its stage info, not by any sandbox', async () => {
+  const { insideStage } = await import('../src/ui/present.mjs');
+  const saved = globalThis.tangu;
+  try {
+    globalThis.tangu = { sandbox: { self: { pluginId: 'showcase' } } };
+    assert.equal(insideStage({}), false, 'the plugin development sandbox runs Showcase as usual');
+    globalThis.tangu = { sandbox: { self: { pluginId: 'showcase', stage: { window: { width: 1440, height: 900, scale: 2 } } } } };
+    assert.equal(insideStage({}), true);
+    assert.equal(insideStage({ stage: { open() {} } }), false);
+  } finally { globalThis.tangu = saved; }
+});
+
+test('a wait step takes neither hold nor cut; trimmed clicks show at least 800 ms', async () => {
+  const { shotShown } = await import('../src/shared/deck.mjs');
+  const shot = (steps) => validateDeck({ version: 1, id: 'w', title: 'w', data: {}, pages: [{ id: 'p', kind: 'shot', theme: 'light', locale: 'en', stage: { fixture: 'workspace', plugins: [] }, steps }] });
+  assert.throws(() => shot([{ action: 'wait', ms: 500, cut: true }]));
+  assert.throws(() => shot([{ action: 'wait', ms: 500, hold: 100 }]));
+  assert.ok(shot([{ action: 'wait', ms: 500 }]));
+  assert.equal(shotShown({ action: 'click', target: 'x', hold: 100 }), 800);
+  assert.equal(shotShown({ action: 'press', key: 'Enter', hold: 0 }), 300);
+  assert.equal(shotShown({ action: 'press', key: 'Enter' }), 900);
+});
