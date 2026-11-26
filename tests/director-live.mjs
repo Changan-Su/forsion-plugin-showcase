@@ -29,7 +29,7 @@ const BUNDLE = path.resolve(opt('bundle', repo));
 const AUTH = path.resolve(opt('auth', path.join(os.homedir(), '.forsion-dev', 'provider-auth.json')));
 const OUT = path.resolve(opt('out', await fs.mkdtemp(path.join(os.tmpdir(), 'showcase-director-live-'))));
 const MESSAGE = '用演示工作室给「日历」做一张宣传图：一页，放真实的日历窗口（用演示数据），标题「一眼看清这周」，导出 PNG。做完告诉我文件在哪。';
-const ALLOWED = new Set(['use_skill', 'view_image', 'display_file', 'read_tool_output', 'get_datetime', 'ask_user', 'load_tools', 'exit_plan_mode']);
+const ALLOWED = new Set(['use_skill', 'view_image', 'display_file', 'read_tool_output', 'get_datetime', 'ask_user', 'load_tools', 'exit_plan_mode', 'log_event', 'remember', 'todo_write']);
 
 const freePort = () => new Promise((resolve, reject) => {
   const s = createServer(); s.unref(); s.on('error', reject);
