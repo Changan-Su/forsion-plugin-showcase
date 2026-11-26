@@ -13,8 +13,11 @@ export const isId = (s) => typeof s === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/u
 export const STAGE_CODES = Object.freeze(['unsupported', 'invalid', 'denied', 'busy', 'fixture-invalid', 'plugin-missing', 'timeout', 'closed', 'error', 'window-size', 'window-not-captured']);
 export const MAX_RENDER_BUDGET = 300_000;
 export const renderBudget = page => {
+  // A shot: open the stage (~10 s), setup, the planned holds, plus ~3 s for each step the stage acts out, then encode.
+  if (page.kind === 'shot') return Math.min(MAX_RENDER_BUDGET, 60_000 + 4_000 * ((page.setup?.length ?? 0) + page.steps.length) + 2 * shotLength(page));
   const windows = page.blocks.filter(b => b.kind === 'window');
-  return Math.min(MAX_RENDER_BUDGET, 30_000 + (windows.length ? 65_000 + windows.reduce((ms, b) => ms + 45_000 + 17_000 * b.steps.length, 0) : 0));
+  // Every page opens a demo stage to be drawn in (present.mjs); each window block opens one more first.
+  return Math.min(MAX_RENDER_BUDGET, 75_000 + windows.reduce((ms, b) => ms + 45_000 + 17_000 * b.steps.length, 0));
 };
 export function deckFilename(id) {
   if (!isId(id)) throw new Error('Invalid deck ID');
@@ -130,49 +133,86 @@ function validateData(d, at) {
 
 const stageString = (value, max, at, blank = false) => need(typeof value === 'string' && value.length <= max && (blank || value.trim()) && !value.includes('\0'), at, 'invalid stage string');
 
-function validateWindow(b, at, base) {
-  fields(b, [...base, 'stage', 'steps'], ['label', 'capture'], at);
-  if (Object.hasOwn(b, 'label')) localized(b.label, `${at}.label`, 120);
-  const s = b.stage;
-  fields(s, ['fixture', 'plugins'], ['engine', 'clock'], `${at}.stage`);
-  need(isId(s.fixture), `${at}.stage.fixture`, 'use a bare fixture name, not a path');
-  items(s.plugins, 16, `${at}.stage.plugins`);
+function validateStageSetup(s, at) {
+  fields(s, ['fixture', 'plugins'], ['engine', 'clock'], at);
+  need(isId(s.fixture), `${at}.fixture`, 'use a bare fixture name, not a path');
+  items(s.plugins, 16, `${at}.plugins`);
   const plugins = new Set();
-  for (const id of s.plugins) unique(id, plugins, `${at}.stage.plugins`);
-  if (Object.hasOwn(s, 'engine')) choice(s.engine, ['none', 'scripted'], `${at}.stage.engine`);
-  if (s.plugins.includes('forsion-calendar')) need(s.engine === 'scripted', `${at}.stage.engine`, 'personal calendar needs scripted');
+  for (const id of s.plugins) unique(id, plugins, `${at}.plugins`);
+  if (Object.hasOwn(s, 'engine')) choice(s.engine, ['none', 'scripted'], `${at}.engine`);
+  if (s.plugins.includes('forsion-calendar')) need(s.engine === 'scripted', `${at}.engine`, 'personal calendar needs scripted');
   if (Object.hasOwn(s, 'clock')) {
     const m = typeof s.clock === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/u.exec(s.clock);
     const d = m && new Date(`${s.clock}:00Z`);
-    need(d && Number.isFinite(+d) && d.toISOString().slice(0, 16) === s.clock, `${at}.stage.clock`, 'expected a valid YYYY-MM-DDTHH:mm local time');
+    need(d && Number.isFinite(+d) && d.toISOString().slice(0, 16) === s.clock, `${at}.clock`, 'expected a valid YYYY-MM-DDTHH:mm local time');
   }
-  items(b.steps, 20, `${at}.steps`);
-  for (const [i, step] of b.steps.entries()) {
-    const spot = `${at}.steps[${i}]`;
+}
+
+// Shot steps may also say how long to linger after the step (hold, ms) and whether to leave it out of the video (cut).
+function validateSteps(steps, at, max, shot = false) {
+  items(steps, max, at);
+  const extra = shot ? ['hold', 'cut'] : [];
+  for (const [i, step] of steps.entries()) {
+    const spot = `${at}[${i}]`;
     switch (step?.action) {
       case 'space': case 'command':
-        fields(step, ['action', 'id'], [], spot); stageString(step.id, 200, spot); break;
+        fields(step, ['action', 'id'], extra, spot); stageString(step.id, 200, spot); break;
       case 'click':
-        fields(step, ['action', 'target'], [], spot); stageString(step.target, 500, spot); break;
+        fields(step, ['action', 'target'], extra, spot); stageString(step.target, 500, spot); break;
       case 'type':
-        fields(step, ['action', 'text'], ['target', 'append'], spot); stageString(step.text, 4000, spot, true);
+        fields(step, ['action', 'text'], ['target', 'append', ...extra], spot); stageString(step.text, 4000, spot, true);
         if (Object.hasOwn(step, 'target')) stageString(step.target, 500, spot);
         if (Object.hasOwn(step, 'append')) need(typeof step.append === 'boolean', spot, 'append must be boolean');
         break;
       case 'press':
-        fields(step, ['action', 'key'], [], spot); stageString(step.key, 60, spot); break;
+        fields(step, ['action', 'key'], extra, spot); stageString(step.key, 60, spot); break;
       case 'scroll':
-        fields(step, ['action', 'dy'], ['target'], spot); number(step.dy, -5000, 5000, spot);
+        fields(step, ['action', 'dy'], ['target', ...extra], spot); number(step.dy, -5000, 5000, spot);
         if (Object.hasOwn(step, 'target')) stageString(step.target, 500, spot);
         break;
+      case 'wait':
+        need(shot, spot, 'wait is only for shot pages');
+        fields(step, ['action', 'ms'], ['cut'], spot); number(step.ms, 100, 10_000, spot); break;
       default: throw new Error(`${spot}: unknown stage action`);
     }
+    if (Object.hasOwn(step, 'hold')) number(step.hold, 0, 5000, `${spot}.hold`);
+    if (Object.hasOwn(step, 'cut')) need(typeof step.cut === 'boolean', `${spot}.cut`, 'cut must be boolean');
   }
+}
+
+function validateWindow(b, at, base) {
+  fields(b, [...base, 'stage', 'steps'], ['label', 'capture'], at);
+  if (Object.hasOwn(b, 'label')) localized(b.label, `${at}.label`, 120);
+  validateStageSetup(b.stage, `${at}.stage`);
+  validateSteps(b.steps, `${at}.steps`, 20);
   if (Object.hasOwn(b, 'capture')) {
     fields(b.capture, ['selector'], [], `${at}.capture`);
     stageString(b.capture.selector, 500, `${at}.capture.selector`);
   }
 }
+
+// A shot page is a short video of one real Forsion window acting out a flow in the demo stage (third round).
+export const SHOT_WINDOW = Object.freeze([1440, 900]);
+export const MAX_SHOT_MS = 60_000;
+function validateShot(p, at) {
+  fields(p, ['id', 'kind', 'theme', 'locale', 'stage', 'steps'], ['title', 'window', 'setup', 'cursor'], 'page');
+  choice(p.theme, ['light', 'dark'], `${at}.theme`); choice(p.locale, ['zh', 'en'], `${at}.locale`);
+  if (Object.hasOwn(p, 'title')) localized(p.title, `${at}.title`, 120);
+  if (Object.hasOwn(p, 'window')) {
+    items(p.window, 2, `${at}.window`, 2);
+    number(p.window[0], 640, 1920, `${at}.window`); number(p.window[1], 480, 1200, `${at}.window`);
+  }
+  if (Object.hasOwn(p, 'cursor')) need(typeof p.cursor === 'boolean', `${at}.cursor`, 'cursor must be boolean');
+  validateStageSetup(p.stage, `${at}.stage`);
+  if (Object.hasOwn(p, 'setup')) validateSteps(p.setup, `${at}.setup`, 20);
+  validateSteps(p.steps, `${at}.steps`, 40, true);
+  need(p.steps.length > 0, `${at}.steps`, 'a shot needs at least one step');
+  need(shotLength(p) <= MAX_SHOT_MS, `${at}.steps`, `holds and waits add up to more than ${MAX_SHOT_MS / 1000} seconds; split the shot`);
+}
+export const isShot = (page) => page?.kind === 'shot';
+export const shotHold = (step) => step.hold ?? (step.action === 'wait' ? 0 : 600);
+// The planned lingering time (holds + waits), not the time the stage takes to act.
+export const shotLength = (page) => page.steps.reduce((ms, s) => ms + shotHold(s) + (s.action === 'wait' ? s.ms : 0), 1200);
 
 export function validateDeck(deck) {
   fields(deck, ['version', 'id', 'title', 'data', 'pages'], [], 'deck');
@@ -185,6 +225,8 @@ export function validateDeck(deck) {
   items(deck.pages, 30, 'deck.pages', 1);
   const pageIds = new Set();
   for (const p of deck.pages) {
+    need(object(p), 'page', 'expected an object');
+    if (p.kind === 'shot') { unique(p.id, pageIds, 'page.id'); validateShot(p, `page.${p.id}`); continue; }
     fields(p, ['id', 'format', 'theme', 'locale', 'blocks'], ['title'], 'page');
     unique(p.id, pageIds, 'page.id'); const at = `page.${p.id}`;
     choice(p.format, Object.keys(FORMATS), `${at}.format`);

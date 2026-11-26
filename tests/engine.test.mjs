@@ -102,7 +102,7 @@ test('registration uses scoped POST routes and plugin/local-run gates', async (t
   const h = harness(t);
   assert.equal(h.meta.id, 'showcase-engine');
   assert.deepEqual([...h.routes.keys()], ['/poll', '/release', '/finish']);
-  assert.deepEqual(h.meta.toolProvider.tools().map(({ name }) => name), ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png'].map((name) => `showcase_${name}`));
+  assert.deepEqual(h.meta.toolProvider.tools().map(({ name }) => name), ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png', 'render_video', 'try_steps'].map((name) => `showcase_${name}`));
   assert.equal(h.tool('save_deck').capabilities.approval, 'command');
   for (const context of [{ execMode: 'sandbox' }, { remote: {} }, { client: 'web/1' }, { runOrigin: 'unattended' }]) {
     assert.equal(h.tool('list_decks').isEnabledFor({}, { ...CONTEXT, ...context }), false);
@@ -396,4 +396,73 @@ test('window jobs keep the lease through the permission wait and preserve host e
     assert.equal(failure.code, code);
     assert.equal(failure.blockId, 'calendar');
   }
+});
+
+// Third round: shot pages become videos, try_steps runs steps without saving, and schema errors name the field.
+const shotDeck = () => validateDeck({ version: 1, id: 'flow', title: 'Flow', data: {}, pages: [{
+  id: 'todo', kind: 'shot', theme: 'light', locale: 'zh', stage: { fixture: 'workspace', plugins: [] },
+  setup: [{ action: 'space', id: 'amadeus' }], steps: [{ action: 'type', text: ' /加入待办', append: true }, { action: 'press', key: 'Enter', hold: 900 }],
+}] });
+
+test('a shot page renders to a verified MP4 and not to a PNG', async (t) => {
+  const h = harness(t);
+  await seed(h, shotDeck());
+  const wrong = await h.run('render_png', { id: 'flow', pageId: 'todo' });
+  assert.equal(wrong.code, 'wrong_output');
+  const result = h.run('render_video', { id: 'flow', pageId: 'todo' });
+  const { payload } = h.poll();
+  assert.equal(payload.job.kind, 'video');
+  assert.match(payload.job.output, /\/exports\/flow-todo-[a-f0-9]{32}\.mp4$/u);
+  assert.equal(h.finish(payload.job, { durationMs: 9000 }).status, 422, 'no file written yet');
+  assert.equal((await result).code, 'video_missing');
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(200)]);
+  const noDuration = h.run('render_video', { id: 'flow', pageId: 'todo' });
+  const jobB = h.poll().payload.job;
+  h.writeOutput(jobB, mp4);
+  assert.equal(h.finish(jobB, {}).status, 400, 'a video receipt needs its duration');
+  assert.equal((await noDuration).code, 'invalid_finish');
+  const again = h.run('render_video', { id: 'flow', pageId: 'todo' });
+  const job = h.poll().payload.job;
+  h.writeOutput(job, mp4);
+  assert.equal(h.finish(job, { durationMs: 9000 }).status, 200);
+  const done = await again;
+  assert.deepEqual([done.ok, done.width, done.height, done.durationMs, done.bytes, done.format], [true, 2880, 1800, 9000, mp4.length, 'mp4']);
+});
+
+test('try_steps reports each step, a failure point and the outline without saving a deck', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const bad = await h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'hover', target: 'x' }] });
+  assert.equal(bad.code, 'invalid_steps');
+  assert.match(bad.error, /steps\[0\]: unknown stage action/u);
+  const pending = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'click', target: 'Launch brief' }, { action: 'press', key: 'End' }] });
+  const { job } = h.poll().payload;
+  assert.equal(job.kind, 'try');
+  assert.equal(job.trial.steps.length, 2);
+  assert.equal(job.deck, undefined);
+  assert.equal(h.finish(job, { ok: false, error: 'Step 2 (press) failed: nothing focused', report: { steps: [{ step: 1, did: 'clicked', target: 'Launch brief' }, { step: 2, error: 'Step 2 (press) failed: nothing focused' }], outline: '[e1] button "主页"' } }).status, 200);
+  const out = await pending;
+  assert.equal(out.completed, false);
+  assert.equal(out.steps[1].error, 'Step 2 (press) failed: nothing focused');
+  assert.match(out.outline, /主页/u);
+  assert.deepEqual((await h.run('list_decks')).decks.map((d) => d.id), [FIXTURE_ID], 'trying steps saves no deck');
+});
+
+test('a schema error names the field the Agent has to fix', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const broken = structuredClone(deck());
+  broken.data = { note: { kind: 'markdown', en: '# Only English' } };
+  broken.pages[0].blocks.push({ id: 'concept', kind: 'concept', style: 'plain', data: 'note', box: [10, 10, 100, 100] });
+  const saved = await h.save(broken);
+  assert.equal(saved.code, 'invalid_deck');
+  assert.match(saved.error, /data\.note: required fields: kind, zh, en/u);
+});
+
+test('the not-connected error never asks the Agent to open or switch anything', async (t) => {
+  const h = harness(t);
+  const none = await h.run('list_decks');
+  assert.equal(none.code, 'workspace_unavailable');
+  assert.doesNotMatch(none.error, /^Open\b|open Showcase/u);
+  assert.match(none.error, /Do not switch the user's Space/u);
 });

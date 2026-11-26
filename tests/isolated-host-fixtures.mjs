@@ -48,7 +48,9 @@ export function scriptedModel() {
       // It cannot consume the plan. The harness requires the actual tool_result before passing.
       const exposed = input.tools?.map((t) => t.function?.name) ?? [];
       attempts.push({ tool: selected?.name, armed: selected ? !selected.called : null, exposed: exposed.includes(selected?.name), count: exposed.length, stream: input.stream });
-      if (exposed.length) assert(selected, 'unplanned model request with tools');
+      // An idle engine also runs its own background requests (minutes-long harnesses hit them). They carry no plan
+      // marker: answer with plain text. A `call` still needs the real tool_result, so this cannot hide a lost plan.
+      if (exposed.length && !selected) attempts.at(-1).background = true;
       if (selected && !selected.called && exposed.length) {
         assert(exposed.includes(selected.name), `${selected.name} not available at inference (got: ${exposed.join(', ')})`);
         selected.called = true;

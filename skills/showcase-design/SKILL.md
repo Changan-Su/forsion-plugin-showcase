@@ -1,6 +1,6 @@
 ---
 name: showcase-design
-description: Author multi-page Showcase v1 demo decks and render 2× PNGs with native Forsion components. Use for product screenshots, source-to-preview layouts, and feature explainers built only from demo data.
+description: Author multi-page Showcase v1 demo decks, render 2× PNGs with native Forsion components and record short videos of a real Forsion window acting out a flow. Use for product screenshots, source-to-preview layouts, feature clips and explainers built only from demo data.
 ---
 
 # Showcase Design
@@ -8,9 +8,11 @@ description: Author multi-page Showcase v1 demo decks and render 2× PNGs with n
 ## Workflow
 
 1. Establish one feature, the audience, the format, and the language. Use fictional demo data written for this graphic. Never inspect a real vault or conversation for material.
-2. Call `showcase_components`. If no desktop workspace is active, ask the user to open Showcase with the intended local vault and keep it open. Do not fall back to a hand-built native interface.
-3. Call `showcase_list_decks` if revising an existing project. Read it with `showcase_read_deck({id})` to obtain its current `revision`. Save with `showcase_save_deck({deck, expectedRevision})`; use `null` only to create a new ID. If a revision has changed, read and merge or ask rather than overwrite.
-4. Call `showcase_render_png({id, pageId, theme?, locale?})` once per requested page. The app writes directly to its work folder; do not supply paths. On success report the returned vault-relative path and dimensions. Use `overlap`, `text-outside-page` and `text-clipped` warnings with block IDs to revise unintended layout problems. If a native block is clipped, enlarge it or shorten the demo content before retrying; no PNG is written. On failure describe the failing block or prerequisite; do not claim an export. The result card is a preview for the user; do not claim to have seen the pixels unless you have.
+2. Call `showcase_components`; its `stageGuide` holds the rules for stage steps. Showcase works in the background: never open, switch or close the user's Spaces, views or windows for it, and never ask the user to keep anything in front. If it reports `workspace_unavailable`, tell the user Showcase needs the Forsion desktop app running with a local vault, and stop. Do not fall back to a hand-built native interface.
+3. Decide per page: a still (`format` page → `showcase_render_png`) explains one state; a **shot** (`kind: "shot"` → `showcase_render_video`) shows the process. When the user asks for a demo of how a feature is used, a video, or anything "like the website", make a shot.
+4. Call `showcase_list_decks` if revising an existing project. Read it with `showcase_read_deck({id})` to obtain its current `revision`. Save with `showcase_save_deck({deck, expectedRevision})`; use `null` only to create a new ID. If a revision has changed, read and merge or ask rather than overwrite.
+5. For shots and window blocks, check the steps with `showcase_try_steps` first; it saves nothing and returns each step's result, the failing step and the final outline. Fix the steps there, not by saving test decks.
+6. Call `showcase_render_png({id, pageId, theme?, locale?})` or `showcase_render_video({id, pageId, theme?, locale?})` once per requested page. The app writes directly to its work folder; do not supply paths. On success report the returned vault-relative path and dimensions. Use `overlap`, `text-outside-page` and `text-clipped` warnings with block IDs to revise unintended layout problems. If a native block is clipped, enlarge it or shorten the demo content before retrying; no PNG is written. On failure describe the failing block or prerequisite; do not claim an export. The result card is a preview for the user; do not claim to have seen the pixels unless you have.
 
 ## v1 data contract
 
@@ -58,11 +60,27 @@ Do not use full chat or records: they require real sessions or a database. Markd
 
 One feature per page. Use one short headline, clear margins and strong contrast. Give the native interface the wider frame; show just enough code to explain what changed. Reuse the same data reference for the source and native view. Keep demos short enough to fit without scrolling. Inspect a phone-sized preview for clipped lines, tiny text, and blank native content before recommending publication. Even when export reports success, this final visual review is separate.
 
+## Shots (videos)
+
+A shot records one real Forsion window in the demo stage while it acts out the steps, like the What's new clips on forsion.net: silent, looping, 10–20 seconds of action, starting on the action. Fields: `id`, `kind: "shot"`, `theme`, `locale`, `stage` (same as a window block), optional `title`, `window: [width, height]` in CSS px (default `[1440, 900]`, recorded at 2×, so 2880 × 1800), optional `setup` (steps before recording starts, such as opening the right note), `steps` (1–40, recorded) and `cursor` (default `true`: a pointer moves to each click). A shot step may add `hold` (ms to linger after it; default 600) and `cut: true` (leave that step out where the host can pause a recording). `{action:"wait", ms}` lingers without acting. Total holds and waits stay under 60 seconds; each step also takes about 1.5 seconds for the stage to settle. Text appears at once, as the clips cut typing anyway.
+
+Sample: a line in a note becomes a dated task (zh stage).
+
+```json
+{"id":"todo","kind":"shot","theme":"light","locale":"zh","stage":{"fixture":"workspace","plugins":["forsion-calendar"],"engine":"scripted","clock":"2026-11-20T10:00"},
+ "setup":[{"action":"space","id":"amadeus"},{"action":"press","key":"Mod+P"},{"action":"type","text":"Launch brief"},{"action":"press","key":"Enter"}],
+ "steps":[{"action":"click","target":"See Storyboard and Asset checklist."},{"action":"press","key":"End"},{"action":"press","key":"Enter"},
+  {"action":"type","text":"Confirm the release notes before Friday.","append":true,"hold":400},
+  {"action":"type","text":" /加入待办","append":true,"hold":900},{"action":"press","key":"Enter","hold":900},{"action":"press","key":"Enter","hold":1500}]}
+```
+
+Report the returned path, pixel size and duration. Watch for a step that did nothing (the outline from `showcase_try_steps` tells you); do not claim the flow worked unless the final outline or a frame shows it.
+
 ## Full-window PNGs
 
-Use `kind: "window"` when the actual app layout matters (calendar, workspace navigation, or a conversation with a real shell). For a single inline editor, table or prompt, prefer a `native` block. The demo stage reads only shipped fixtures, never the user's notes or calendar. No video. On an old desktop only `window` needs an upgrade.
+Use `kind: "window"` when the actual app layout matters (calendar, workspace navigation, or a conversation with a real shell). For a single inline editor, table or prompt, prefer a `native` block. The demo stage reads only shipped fixtures, never the user's notes or calendar. For a process, use a shot instead. On an old desktop only `window` needs an upgrade.
 
-Use a bare packaged fixture name (`workspace`), not a filesystem path, and name installed plugin IDs (for Store installs, the effective `market-…` ID). Keep steps short: at most 20. Allowed shapes are `{action:"space",id}`, `{action:"command",id}`, `{action:"click",target}`, `{action:"type",text,target?,append?}`, `{action:"press",key}`, `{action:"scroll",dy,target?}`; a target is visible text or `css:<selector>` (use stable selectors). For a full window omit `capture`; `{capture:{selector}}` takes a crop and fills the block in proportion. Choose an exact integer CSS aspect ratio within 640–3840 × 480–2400. Capture is 2× and inherits the page theme and locale. With only a preview, do not assume a stage has opened: click Take a shot, or call `showcase_render_png` to fill missing captures. Only cached shots are allowed by the view's Export PNG button.
+Use a bare packaged fixture name (`workspace`), not a filesystem path, and name installed plugin IDs (for Store installs, the effective `market-…` ID). Keep steps short: at most 20. Allowed shapes are `{action:"space",id}`, `{action:"command",id}`, `{action:"click",target}`, `{action:"type",text,target?,append?}`, `{action:"press",key}`, `{action:"scroll",dy,target?}`; a target is visible text, an outline reference like `e12`, or `css:<selector>` (use stable selectors). `type` replaces the focused field or note line unless `append: true`; a slash command needs whitespace before `/` (see `stageGuide`). For a full window omit `capture`; `{capture:{selector}}` takes a crop and fills the block in proportion. Choose an exact integer CSS aspect ratio within 640–3840 × 480–2400. Capture is 2× and inherits the page theme and locale. `showcase_render_png` captures missing window shots itself, in the background.
 
 **Personal calendar.** Use `engine: "scripted"`; `none` cannot read it. Put a real, readable `human/CALENDAR.db` inside the fixture, not in `vault/`. It is a classic DbFile JSON (`version`, `name`, `columns`, `rows`, no `source`; max 8 MB). Every column needs `id`, `name`, `type`; every row needs `id`, `cells`. Use `name` (`text`), `date` (`calendarDate`), optionally `done` (`checkbox`); a checkbox column makes every row look like a to-do. Example date: `"2026-11-20T14:00/2026-11-20T15:00"`. `engine.json` is required; `{ "runs": [] }` is enough for calendar alone. A link at `human/` or `CALENDAR.db`, an unreadable file, or invalid data returns `fixture-invalid`. GET/PUT use that stage's in-memory calendar only. Set the clock to a week with fixture events.
 

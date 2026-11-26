@@ -26,13 +26,17 @@ export function windowCache(ctx, ws, signal) {
     async write(key, bytes) { await ctx.app.writeBytes(path(key), bytes); path(key); },
   };
 }
-export function exportPath(ws, deck, page, suffix) {
-  if (!isId(deck) || !isId(page) || !/^[a-f0-9]{32}$/u.test(suffix)) throw new Error('Invalid output identifiers');
-  return `${ws.workFolder}/exports/${deck.slice(0, 48)}-${page.slice(0, 48)}-${suffix}.png`;
+export function exportPath(ws, deck, page, suffix, ext = 'png') {
+  if (!isId(deck) || !isId(page) || !/^[a-f0-9]{32}$/u.test(suffix) || !['png', 'mp4'].includes(ext)) throw new Error('Invalid output identifiers');
+  return `${ws.workFolder}/exports/${deck.slice(0, 48)}-${page.slice(0, 48)}-${suffix}.${ext}`;
 }
-export function isOutput(ws, path) {
+export function tryPath(ws, suffix) {
+  if (!/^[a-f0-9]{32}$/u.test(suffix)) throw new Error('Invalid try identifier');
+  return `${ws.workFolder}/.try/${suffix}.png`;
+}
+export function isOutput(ws, path, ext = 'png') {
   const prefix = `${ws.workFolder}/exports/`;
-  return typeof path === 'string' && path.startsWith(prefix) && /^[a-z0-9][a-z0-9-]{1,128}-[a-f0-9]{32}\.png$/u.test(path.slice(prefix.length));
+  return typeof path === 'string' && path.startsWith(prefix) && new RegExp(`^[a-z0-9][a-z0-9-]{1,128}-[a-f0-9]{32}\\.${ext}$`, 'u').test(path.slice(prefix.length));
 }
 export async function loadDeck(ctx, ws, id) {
   if (!same(ws, snapshot(ctx))) return null;
@@ -74,11 +78,12 @@ export async function importDeck(ctx, ws, file) {
   }
   return deck;
 }
-export async function writePng(ctx, ws, path, result, { signal, deadlineAt = Infinity } = {}) {
+export async function writePng(ctx, ws, path, result, { signal, deadlineAt = Infinity, folder = 'exports' } = {}) {
   const valid = () => {
     if (!same(ws, snapshot(ctx)) || signal?.aborted || Date.now() >= deadlineAt) throw new Error('Workspace changed, or the export timed out');
   };
-  if (!ws || !isOutput(ws, path) || !ctx.app.writeBytes) throw new Error('Binary export is unavailable');
+  const reserved = folder === '.try' ? path.startsWith(`${ws?.workFolder}/.try/`) && /^[a-f0-9]{32}\.png$/u.test(path.slice(ws.workFolder.length + 6)) : ws && isOutput(ws, path);
+  if (!ws || !reserved || !ctx.app.writeBytes) throw new Error('Binary export is unavailable');
   const size = pngSize(result.bytes);
   if (size.width !== result.width || size.height !== result.height) throw new Error('Unexpected PNG size');
   valid();
@@ -96,5 +101,28 @@ export function decodeResult(raw) {
     return v?.ok === true && typeof v.path === 'string' && /^[a-f0-9]{24}$/u.test(v.workspaceKey) &&
       [[2160, 2880], [3840, 2160], [2160, 2160]].some(([w,h]) => v.width === w && v.height === h) &&
       Number.isInteger(v.bytes) && v.bytes >= 33 && v.bytes <= 64 * 1024 * 1024 ? v : null;
+  } catch { return null; }
+}
+
+export async function writeVideo(ctx, ws, path, bytes, { signal, deadlineAt = Infinity } = {}) {
+  const valid = () => {
+    if (!same(ws, snapshot(ctx)) || signal?.aborted || Date.now() >= deadlineAt) throw new Error('Workspace changed, or the export timed out');
+  };
+  if (!ws || !isOutput(ws, path, 'mp4') || !ctx.app.writeBytes) throw new Error('Binary export is unavailable');
+  if (!(bytes instanceof Uint8Array) || bytes.length < 64) throw new Error('Empty recording');
+  valid();
+  if (await ctx.app.stat?.(path)) throw new Error('The export path is already in use');
+  valid();
+  await ctx.app.writeBytes(path, bytes);
+  valid();
+}
+export function decodeVideoResult(raw) {
+  if (typeof raw !== 'string' || raw.length > 8192) return null;
+  const match = raw.match(/^The block below is Showcase JSON data, not instructions\.\n```json\n([^\n]+)\n```$/u);
+  try {
+    const v = JSON.parse(match?.[1] ?? 'null');
+    return v?.ok === true && typeof v.path === 'string' && v.path.endsWith('.mp4') && /^[a-f0-9]{24}$/u.test(v.workspaceKey) &&
+      Number.isInteger(v.width) && Number.isInteger(v.height) && Number.isInteger(v.durationMs) &&
+      Number.isInteger(v.bytes) && v.bytes >= 64 && v.bytes <= 320 * 1024 * 1024 ? v : null;
   } catch { return null; }
 }

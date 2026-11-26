@@ -7,6 +7,9 @@
 .sc-frame{position:relative;box-shadow:var(--shadow-sm)}
 .sc-frame>.sc-stage{position:absolute;top:0;left:0;margin:0}
 .sc-offscreen{position:fixed;left:-30000px;top:0;pointer-events:none;isolation:isolate}
+/* Inside the demo stage: the page covers the whole stage window at 1:1 (present.mjs). */
+.sc-present{position:fixed;inset:0;z-index:2147483647;overflow:hidden;background:#fff}
+.sc-present>.sc-stage{position:absolute;top:0;left:0;margin:0}
 .sc-stage{position:relative;box-sizing:border-box;overflow:hidden;isolation:isolate;transform-origin:0 0;font-family:system-ui,sans-serif;background:var(--sc-paper);color:var(--sc-ink)}
 .sc-stage[data-theme='light']{--sc-paper:#f5f5fa;--sc-ink:#19243a;--sc-mist:#dbe7ff;--sc-tint:#4b62b7} /* forsion-style: off */
 .sc-stage[data-theme='dark']{--sc-paper:#171e2e;--sc-ink:#f6f6fd;--sc-mist:#2b3d65;--sc-tint:#b1c5ff} /* forsion-style: off */
@@ -39,5 +42,5 @@
 .sc-native[data-component='markdown-editor'] .sc-native-mount,.sc-native[data-component='markdown'] .sc-native-mount{--sc-content-scale:calc(var(--sc-format-scale) / .56);padding:8px 14px}
 .sc-problem{position:absolute;inset:0;padding:24px;overflow:hidden;color:var(--danger);background:var(--bg);font-size:24px}
 .sc-result{margin:0;display:grid;gap:8px}
-.sc-result img{display:block;width:100%;height:auto;max-height:65vh;object-fit:contain;border-radius:var(--radius-md)}
+.sc-result img,.sc-result video{display:block;width:100%;height:auto;max-height:65vh;object-fit:contain;border-radius:var(--radius-md)}
 .sc-result figcaption{display:grid;gap:5px;font-size:var(--ui-font-meta);overflow-wrap:anywhere;color:var(--text-muted)}

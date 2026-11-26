@@ -1,4 +1,5 @@
-import { pngSize, STAGE_CODES } from '../shared/deck.mjs';
+import { FORMATS, pngSize, SHOT_WINDOW, shotHold, STAGE_CODES } from '../shared/deck.mjs';
+import { PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
 const canStage = ctx => typeof ctx.stage?.open === 'function';
@@ -120,11 +121,134 @@ export function createWindows(ctx) {
       return bytes;
     });
   }
-  return { get };
+  return { get, serial };
 }
 
 export async function prepareWindows(windows, page, theme, locale, cache, options) {
   const shots = new Map();
   for (const b of page.blocks) if (b.kind === 'window') shots.set(b.id, await windows.get(b, theme ?? page.theme, locale ?? page.locale, cache, options));
   return shots;
+}
+
+function pageError(report) {
+  const issue = report?.issues?.[0];
+  const en = report?.issues?.map(i => i.en).join('; ') || report?.error || 'The stage could not draw this page.';
+  const zh = report?.issues?.map(i => i.zh).join('；') || report?.error || '舞台没能画出这一页。';
+  return Object.assign(new Error(en), { en, zh, ...(issue?.code === 'error' && issue.id ? { code: 'error', blockId: issue.id } : {}) });
+}
+
+// Draws a page inside a demo stage that includes Showcase itself (present.mjs) and captures it at 2×.
+// Nothing is drawn in the user's window, so it works while that window is minimized or covered.
+export async function presentPage(ctx, windows, { deck, page, theme, locale, shots }, signal) {
+  if (!canStage(ctx)) throw Object.assign(new Error('This export requires a newer Forsion with the demo stage.'), { zh: '导出需要带演示舞台的新版 Forsion。', en: 'This export requires a newer Forsion with the demo stage.' });
+  const [width, height] = FORMATS[page.format];
+  return windows.serial(async () => {
+    let stage, failure, result;
+    try {
+      check(signal);
+      stage = await ctx.stage.open({ includeSelf: true, engine: 'none', theme, locale, window: [width, height, 2] });
+      check(signal);
+      let report;
+      try {
+        await stage.command(PRESENT_COMMAND, { deck, pageId: page.id, theme, locale, shots: Object.fromEntries([...shots].map(([id, bytes]) => [id, toBase64(bytes)])) });
+      } catch (error) { report = readReport(error); if (!report) throw error; }
+      if (!report?.ok) throw pageError(report);
+      check(signal);
+      const image = await stage.capture({ selector: '.sc-present > .sc-stage' });
+      if (image.width !== width * 2 || image.height !== height * 2 || !image.bytes?.length) throw new Error(`The stage returned a ${image.width} × ${image.height} image instead of ${width * 2} × ${height * 2}.`);
+      result = { bytes: image.bytes, width: image.width, height: image.height, warnings: report.warnings ?? [] };
+    } catch (error) { failure = error; }
+    finally { if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ } }
+    if (failure) {
+      if (failure.en) throw failure;
+      const code = STAGE_CODES.includes(failure.code) ? failure.code : 'error';
+      const detail = String(failure.message ?? failure).slice(0, 1000);
+      throw Object.assign(new Error(detail), { zh: `舞台出图失败（${code}）：${detail}`, en: `The stage could not export this page (${code}): ${detail}` });
+    }
+    return result;
+  });
+}
+
+const pause = (ms, signal) => new Promise((resolve, reject) => {
+  signal?.throwIfAborted();
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, ms);
+  const stop = () => { clearTimeout(timer); reject(signal.reason); };
+  signal?.addEventListener('abort', stop, { once: true });
+});
+const openFor = (ctx, page, theme, locale) => {
+  const { fixture, plugins, engine = 'none', clock } = page.stage;
+  const [width, height] = page.window ?? SHOT_WINDOW;
+  return ctx.stage.open({ fixture: `fixtures/${fixture}`, plugins, engine, ...(clock ? { clock } : {}), theme, locale, window: [width, height, 2] });
+};
+async function act(stage, step, n, signal) {
+  try {
+    if (step.action === 'wait') { await pause(step.ms, signal); return { did: `waited ${step.ms} ms`, target: '' }; }
+    return await actions[step.action](stage, step);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw Object.assign(new Error(`Step ${n} (${step.action}) failed: ${String(error?.message ?? error).slice(0, 600)}`), { stageCode: error?.code });
+  }
+}
+function stageFailure(failure, what) {
+  if (failure?.en) return failure;
+  const code = STAGE_CODES.includes(failure?.code ?? failure?.stageCode) ? (failure.code ?? failure.stageCode) : failure?.name === 'TimeoutError' ? 'timeout' : 'error';
+  const detail = String(failure?.message ?? failure).slice(0, 1000);
+  return Object.assign(new Error(detail), { zh: `舞台${what}失败（${code}）：${detail}`, en: `The stage could not ${what === '录像' ? 'record this shot' : 'run these steps'} (${code}): ${detail}` });
+}
+
+// Records a shot page: setup steps first, then the recorded steps with their holds. Nothing touches the user's window.
+export async function recordShot(ctx, windows, page, theme, locale, signal) {
+  if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '录像');
+  return windows.serial(async () => {
+    let stage, rec, failure, result;
+    try {
+      stage = await openFor(ctx, page, theme, locale);
+      for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal); }
+      rec = await stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' });
+      // Older hosts cannot pause a recording: a cut step is then recorded like any other.
+      const canCut = typeof rec.pause === 'function' && typeof rec.resume === 'function';
+      for (const [i, step] of page.steps.entries()) {
+        signal?.throwIfAborted();
+        const cut = step.cut === true && canCut;
+        if (cut) await rec.pause();
+        await act(stage, step, i + 1, signal);
+        if (cut) await rec.resume();
+        await pause(shotHold(step), signal);
+      }
+      await pause(1200, signal);
+      const video = await rec.stop(); rec = null;
+      if (!video?.bytes?.length) throw new Error('The stage returned an empty recording.');
+      result = video;
+    } catch (error) { failure = error; }
+    finally {
+      if (rec) try { await rec.stop(); } catch { /* closing the stage ends it too */ }
+      if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ }
+    }
+    if (failure) throw stageFailure(failure, '录像');
+    return result;
+  });
+}
+
+// Runs steps without recording and reports what each did, the final outline and a screenshot (showcase_try_steps).
+export async function trySteps(ctx, windows, page, theme, locale, signal) {
+  if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '试走');
+  return windows.serial(async () => {
+    const steps = [];
+    let stage, error, outline = '', image;
+    try {
+      stage = await openFor(ctx, page, theme, locale);
+      const all = [...(page.setup ?? []).map((s, i) => [s, `setup ${i + 1}`]), ...page.steps.map((s, i) => [s, i + 1])];
+      for (const [k, [step, n]] of all.entries()) {
+        signal?.throwIfAborted();
+        try {
+          const done = await act(stage, step, n, signal);
+          steps.push({ step: k + 1, did: String(done?.did ?? '').slice(0, 500), target: String(done?.target ?? '').slice(0, 500) });
+        } catch (e) { error = e.message; steps.push({ step: k + 1, error: String(e.message).slice(0, 2000) }); break; }
+      }
+      outline = String((await stage.read()).outline ?? '').slice(0, 12_000);
+      if (!error) image = await stage.capture();
+    } catch (e) { if (signal?.aborted) throw e; error ??= stageFailure(e, '试走').en; }
+    finally { if (stage) try { await stage.close(); } catch { /* idle stop */ } }
+    return { ok: !error, steps, outline, image, error };
+  });
 }

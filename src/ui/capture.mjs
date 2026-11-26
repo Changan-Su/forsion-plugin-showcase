@@ -8,12 +8,21 @@ function captureError(zh, en) {
 function check(signal) {
   if (signal?.aborted) throw captureError('导出已取消或超时。', 'PNG export was cancelled or timed out.');
 }
-function within(promise, signal, timeout) {
+// Each wait names itself, so a timeout says which stage of the export stalled (11-25 every wait reported the same text).
+const WAITS = {
+  ready: ['等待舞台组件就绪超时', 'the stage components to become ready'],
+  fonts: ['等待字体与图片资源超时', 'fonts and images'],
+  frame: ['等待界面重绘超时（窗口可能被最小化或遮住）', 'a repaint (the window may be minimized or covered)'],
+  raster: ['栅格化超时', 'DOM rasterization'],
+  encode: ['PNG 编码超时', 'PNG encoding'],
+};
+function within(promise, signal, timeout, what) {
   check(signal);
+  const [zh, en] = WAITS[what];
   return new Promise((resolve, reject) => {
     const stop = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
     const onAbort = () => { stop(); reject(captureError('导出已取消。', 'PNG export was cancelled.')); };
-    const timer = setTimeout(() => { stop(); reject(captureError('等待画面资源超时。', 'Timed out waiting for capture resources.')); }, timeout);
+    const timer = setTimeout(() => { stop(); reject(Object.assign(captureError(`${zh}。`, `Timed out waiting for ${en}.`), { wait: what })); }, timeout);
     signal?.addEventListener('abort', onAbort, { once: true });
     Promise.resolve(promise).then(v => { stop(); resolve(v); }, e => { stop(); reject(e); });
   });
@@ -78,16 +87,16 @@ function checkPaint(canvas, stage) {
 
 // Stage render/capture boundary. A future host-pixel implementation can replace this module.
 export async function capturePng(stage, { signal } = {}) {
-  await within(stage.ready, signal, 6500);
+  await within(stage.ready, signal, 6500, 'ready');
   if (stage.issues.length) {
     const error = captureError(stage.issues.map(e => e.zh).join('；'), stage.issues.map(e => e.en).join('; '));
     const window = stage.issues.find(e => e.code === 'error');
     throw window ? Object.assign(error, { code: window.code, blockId: window.id }) : error;
   }
   const doc = stage.element.ownerDocument;
-  await within(Promise.all([doc.fonts?.ready, inspectStage(stage)]), signal, 2500);
+  await within(Promise.all([doc.fonts?.ready, inspectStage(stage)]), signal, 2500, 'fonts');
   // Yield a frame for native React and font metrics, but never ask for a system screenshot.
-  await within(new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))), signal, 2500);
+  await within(new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))), signal, 2500, 'frame');
   const { width, height } = stage;
   const layout = inspectLayout(stage);
   if (layout.cropped.length) {
@@ -101,11 +110,11 @@ export async function capturePng(stage, { signal } = {}) {
       width, height, canvasWidth: width, canvasHeight: height, pixelRatio: 2,
       skipAutoScale: true, skipFonts: true,
       style: { transform: 'none', zoom: '1' },
-    }), signal, 12_000);
+    }), signal, 12_000, 'raster');
     check(signal);
     if (canvas.width !== 2 * width || canvas.height !== 2 * height) throw captureError('出图尺寸不正确。', 'Capture size did not match the requested 2× dimensions.');
     checkPaint(canvas, stage);
-    const blob = await within(pngBlob(canvas), signal, 5000);
+    const blob = await within(pngBlob(canvas), signal, 5000, 'encode');
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const info = pngSize(bytes);
     if (info.width !== width * 2 || info.height !== height * 2) throw captureError('PNG 文件头尺寸不正确。', 'The PNG header does not match the expected dimensions.');

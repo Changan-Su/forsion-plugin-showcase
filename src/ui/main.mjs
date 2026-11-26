@@ -1,9 +1,9 @@
 import css from './stage.css';
-import { FORMATS, isId, localText, pngSize, renderBudget, validateDeck, STAGE_CODES } from '../shared/deck.mjs';
-import { capturePng } from './capture.mjs';
+import { FORMATS, isId, isShot, localText, MAX_RENDER_BUDGET, pngSize, renderBudget, validateDeck, STAGE_CODES } from '../shared/deck.mjs';
 import { availableComponents, mountStage, node, tr } from './stage.mjs';
-import { decodeResult, exportPath, importDeck, isOutput, keyOf, listDecks, loadDeck, same, snapshot, windowCache, writePng } from './workspace.mjs';
-import { createWindows, prepareWindows } from './window.mjs';
+import { decodeResult, decodeVideoResult, exportPath, importDeck, isOutput, keyOf, listDecks, loadDeck, same, snapshot, tryPath, windowCache, writePng, writeVideo } from './workspace.mjs';
+import { createWindows, prepareWindows, presentPage, recordShot, trySteps } from './window.mjs';
+import { insideStage, present, PRESENT_COMMAND } from './present.mjs';
 
 const title = { zh: '演示工作室', en: 'Showcase' };
 const intro = { zh: '导入演示稿 JSON，或请演示导演新建一份。', en: 'Import a demo deck JSON or ask the Showcase Director to make one.' };
@@ -27,16 +27,11 @@ const warnings = (ctx, codes) => [
 async function render(ctx, windows, options, ws, output, signal, deadlineAt) {
   const page = validateDeck(options.deck).pages.find(p => p.id === options.pageId);
   if (!page) throw new Error('Page not found');
-  const shots = await prepareWindows(windows, page, options.theme, options.locale, windowCache(ctx, ws, signal), { mode: deadlineAt ? 'fill' : 'cached', signal });
-  const host = node(document.body, 'div', 'sc-offscreen');
-  host.setAttribute('aria-hidden', 'true'); host.inert = true;
-  let stage;
-  try {
-    stage = mountStage(ctx, host, { ...options, shots, capture: true });
-    const png = await capturePng(stage, { signal });
-    await writePng(ctx, ws, output, png, { signal, deadlineAt });
-    return png;
-  } finally { stage?.dispose(); host.remove(); }
+  const theme = options.theme ?? page.theme, locale = options.locale ?? page.locale;
+  const shots = await prepareWindows(windows, page, theme, locale, windowCache(ctx, ws, signal), { mode: deadlineAt ? 'fill' : 'cached', signal });
+  const png = await presentPage(ctx, windows, { deck: options.deck, page, theme, locale, shots }, signal);
+  await writePng(ctx, ws, output, png, { signal, deadlineAt });
+  return png;
 }
 
 function pollEngine(ctx, windows) {
@@ -53,13 +48,31 @@ function pollEngine(ctx, windows) {
       if (!job || controller.signal.aborted) return;
       const r = { workerId, id: job.id, lease: job.lease, root: ws.root, workFolder: ws.workFolder };
       try {
-        const page = validateDeck(job.deck).pages.find(p => p.id === job.pageId);
-        if (!page || !Number.isFinite(job.deadlineAt) || job.deadlineAt <= Date.now() || job.deadlineAt - Date.now() > renderBudget(page) + 2000 ||
-          !same(ws, snapshot(ctx)) || job.output !== exportPath(ws, job.deck.id, job.pageId, job.id) ||
-          ![undefined, 'light', 'dark'].includes(job.theme) || ![undefined, 'zh', 'en'].includes(job.locale)) throw new Error('Invalid render task or workspace changed');
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
-        const png = await render(ctx, windows, job, ws, job.output, signal, job.deadlineAt);
-        Object.assign(r, { ok: true, warnings: png.warnings });
+        const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
+        const sane = Number.isFinite(job.deadlineAt) && job.deadlineAt > Date.now() && same(ws, snapshot(ctx)) &&
+          [undefined, 'light', 'dark'].includes(job.theme) && [undefined, 'zh', 'en'].includes(job.locale);
+        if (job.kind === 'try') {
+          const page = validateDeck({ version: 1, id: 'try', title: 'try', data: {}, pages: [job.trial] }).pages[0];
+          if (!sane || job.deadlineAt - Date.now() > MAX_RENDER_BUDGET + 5000 || job.output !== tryPath(ws, job.id)) throw new Error('Invalid try task or workspace changed');
+          const run = signal();
+          const out = await trySteps(ctx, windows, page, page.theme, page.locale, run);
+          if (out.ok) await writePng(ctx, ws, job.output, out.image, { signal: run, deadlineAt: job.deadlineAt, folder: '.try' });
+          Object.assign(r, { ok: out.ok, report: { steps: out.steps, outline: out.outline }, ...(out.ok ? {} : { error: out.error }) });
+        } else {
+          const page = validateDeck(job.deck).pages.find(p => p.id === job.pageId);
+          const video = job.kind === 'video';
+          if (!page || !sane || video !== isShot(page) || job.deadlineAt - Date.now() > renderBudget(page) + 2000 ||
+            job.output !== exportPath(ws, job.deck.id, job.pageId, job.id, video ? 'mp4' : 'png')) throw new Error('Invalid render task or workspace changed');
+          const run = signal();
+          if (video) {
+            const clip = await recordShot(ctx, windows, page, job.theme ?? page.theme, job.locale ?? page.locale, run);
+            await writeVideo(ctx, ws, job.output, clip.bytes, { signal: run, deadlineAt: job.deadlineAt });
+            Object.assign(r, { ok: true, durationMs: Math.max(0, Math.round(clip.durationMs)) });
+          } else {
+            const png = await render(ctx, windows, job, ws, job.output, run, job.deadlineAt);
+            Object.assign(r, { ok: true, warnings: png.warnings });
+          }
+        }
       } catch (err) {
         Object.assign(r, { ok: false, error: err?.en ?? 'The desktop could not export this page. Check the active vault and native blocks.' });
         if (STAGE_CODES.includes(err?.code) && isId(err.blockId)) Object.assign(r, { code: err.code, blockId: err.blockId });
@@ -71,14 +84,17 @@ function pollEngine(ctx, windows) {
   return {
     start(ws) {
       if (current || !ws?.workPath || !ctx.app.writeBytes || !ctx.tangu?.request) return;
-      current = { ws, workerId: suffix(), controller: new AbortController(), idle: 0 };
-      void tick(current);
+      const worker = current = { ws, workerId: suffix(), controller: new AbortController(), idle: 0 };
+      // One worker per app, whichever window holds the lock; another window takes over when that one closes.
+      const run = () => new Promise(done => { worker.done = done; void tick(worker); });
+      if (navigator.locks?.request) navigator.locks.request('showcase-worker', { signal: worker.controller.signal }, run).catch(() => {});
+      else void run();
     },
     stop() {
       const worker = current;
       if (!worker) return Promise.resolve();
       current = undefined;
-      clearTimeout(worker.timer); worker.controller.abort();
+      clearTimeout(worker.timer); worker.controller.abort(); worker.done?.();
       return request('/release', { workerId: worker.workerId }, AbortSignal.timeout(4000)).catch(() => {});
     },
   };
@@ -123,11 +139,52 @@ function registerCard(ctx) {
   });
 }
 
+function registerVideoCard(ctx) {
+  ctx.registerToolResultRenderer?.({
+    tool: 'showcase_render_video', title: () => t(ctx, '演示视频', 'Showcase video'), surface: 'inline',
+    mount(el, call) {
+      const result = decodeVideoResult(call.result);
+      const f = node(el, 'figure', 'sc-result');
+      const caption = node(f, 'figcaption');
+      let done = false, url;
+      const unavailable = () => { if (!done) { f.querySelector('video')?.remove(); caption.textContent = t(ctx, '视频不在当前演示工作文件夹，或已经移除。', 'The video is outside the current Showcase workspace or has been removed.'); } };
+      const ws = snapshot(ctx);
+      void (async () => {
+        try {
+          if (!result || !ws || !isOutput(ws, result.path, 'mp4') || await keyOf(ws) !== result.workspaceKey || !same(ws, snapshot(ctx)) || done) return unavailable();
+          const bytes = await ctx.app.readBytes?.(result.path);
+          if (!bytes || bytes.byteLength !== result.bytes || !same(ws, snapshot(ctx)) || done) return unavailable();
+          url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+          // Like the What's new clips: silent, looping, starts by itself.
+          const video = node(f, 'video'); f.prepend(video);
+          Object.assign(video, { muted: true, loop: true, autoplay: true, playsInline: true, src: url });
+          video.setAttribute('aria-label', t(ctx, '导出的演示视频', 'Exported Showcase video'));
+          video.onerror = unavailable;
+          node(caption, 'span', undefined, `${result.width} × ${result.height} · ${(result.durationMs / 1000).toFixed(1)} s · MP4`);
+          node(caption, 'code', undefined, result.path);
+          const open = node(caption, 'button', 'btn ghost sm', t(ctx, '打开原片', 'Open full video'));
+          open.addEventListener('click', () => { if (same(ws, snapshot(ctx))) ctx.app.openFile(result.path); });
+        } catch { unavailable(); }
+      })();
+      return () => { done = true; if (url) URL.revokeObjectURL(url); f.remove(); };
+    },
+  });
+}
+
 export function activate(ctx) {
   ctx.addStyle?.(css);
+  if (insideStage(ctx)) {
+    // The copy inside a demo stage only draws pages for the director; no list, view or worker.
+    ctx.registerCommand?.({ id: PRESENT_COMMAND, title: { zh: '演示工作室：展示一页', en: 'Showcase: present a page' }, run: (args) => present(ctx, args) });
+    return () => {};
+  }
   registerCard(ctx);
+  registerVideoCard(ctx);
   const windows = createWindows(ctx);
   const poll = pollEngine(ctx, windows);
+  // The copy that can open a stage takes render jobs in the background, with or without the Showcase view open.
+  // The copy inside a stage (no ctx.stage there) never polls: it only presents pages for the director.
+  const director = typeof ctx.stage?.open === 'function' && typeof ctx.tangu?.request === 'function';
   const subscribers = new Set(), views = new Set();
   let list = [], active = null, workspace = null, generation = 0, refreshTimer, watchTimer, pendingRefresh = false, stopped = false;
   let release = Promise.resolve();
@@ -138,7 +195,7 @@ export function activate(ctx) {
   }
   function startPoll() {
     const when = release, ws = workspace;
-    void when.then(() => { if (!stopped && views.size && when === release && ws && same(ws, snapshot(ctx))) poll.start(ws); });
+    void when.then(() => { if (!stopped && director && when === release && ws && same(ws, snapshot(ctx))) poll.start(ws); });
   }
   function syncWorkspace(force = false) {
     const ws = snapshot(ctx);
@@ -320,12 +377,15 @@ export function activate(ctx) {
       watchTimer = setInterval(checkWorkspace, 250);
     }
     const unsub = ctx.subscribeLocale?.(() => { importBtn.textContent = t(ctx, '导入演示稿', 'Import deck'); out.textContent = t(ctx, '导出 PNG', 'Export PNG'); draw(); });
-    return () => { closed = true; io.abort(); views.delete(view); if (!views.size) { stopWatching(); stopPoll(); } observer.disconnect(); unsub?.(); stage?.dispose(); space?.dispose?.(); resetControls(); head?.dispose?.(); root.remove(); };
+    return () => { closed = true; io.abort(); views.delete(view); if (!views.size) stopWatching(); observer.disconnect(); unsub?.(); stage?.dispose(); space?.dispose?.(); resetControls(); head?.dispose?.(); root.remove(); };
   } });
   function stopWatching() {
     if (watchTimer === undefined) return;
     clearInterval(watchTimer); watchTimer = undefined;
     window.removeEventListener('storage', checkWorkspace); window.removeEventListener('focus', checkWorkspace);
   }
-  return () => { stopped = true; clearTimeout(refreshTimer); stopWatching(); stopPoll(); vaultEvents?.(); };
+  // Without a view, watch the vault slowly: it may be restored after start-up, or switched.
+  const backgroundWatch = director ? setInterval(checkWorkspace, 2000) : undefined;
+  if (director) checkWorkspace();
+  return () => { stopped = true; clearTimeout(refreshTimer); clearInterval(backgroundWatch); stopWatching(); stopPoll(); vaultEvents?.(); };
 }

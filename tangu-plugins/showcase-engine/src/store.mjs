@@ -19,6 +19,8 @@ const conflict = () => fail('revision_conflict', 'The deck changed. Read it agai
 const MAX_DECK_BYTES = 1024 * 1024;
 const MAX_LISTED = 256;
 const MAX_PNG_BYTES = 40 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 320 * 1024 * 1024;
+export const OUTPUT_FOLDERS = Object.freeze(['exports', '.try']);
 const revisionFor = (ws, name, bytes) => {
   const { stat } = walk(ws);
   if (!stat) unsafePath();
@@ -109,7 +111,7 @@ function readRegular(ws, folder, name, maxBytes) {
     if (!isSafeFile(stat)) unsafePath();
     if (!stableFile(stat, before.stat) || !stableFile(stat, target(ws, folder, name).stat)) changed();
     if (stat.size > maxBytes) {
-      if (folder === 'exports') fail('invalid_png', 'The PNG exceeds the 40 MiB export limit.', 413);
+      if (OUTPUT_FOLDERS.includes(folder)) fail('invalid_png', 'The PNG exceeds the 40 MiB export limit.', 413);
       fail('deck_too_large', 'The deck exceeds the 1 MiB storage limit.', 413);
     }
     const bytes = Buffer.alloc(stat.size);
@@ -130,9 +132,11 @@ function fileFor(id) {
   return deckFilename(id);
 }
 
+// The validator names the field ("data.example: required fields: kind, zh, en"); an Agent fixing a deck needs it.
 function checkDeck(deck, code = 'invalid_deck') {
-  try { return validateDeck(deck); } catch {
-    fail(code, 'The deck does not match the Showcase v1 schema.');
+  try { return validateDeck(deck); } catch (error) {
+    const where = String(error?.message ?? '').replace(/[\u0000-\u001f\u007f]+/gu, ' ').slice(0, 300);
+    fail(code, `The deck does not match the Showcase v1 schema${where ? `: ${where}` : '.'}`);
   }
 }
 
@@ -213,12 +217,33 @@ export function saveDeck(ws, deck, expectedRevision) {
   return { id: deck.id, revision: revisionFor(ws, name, bytes), path: `${ws.workFolder}/decks/${name}` };
 }
 
-export function ensureUnusedOutput(ws, filename) {
-  if (target(ws, 'exports', filename).stat) fail('output_exists', 'The reserved export destination already exists.', 409);
+export function ensureUnusedOutput(ws, filename, folder = 'exports') {
+  if (!OUTPUT_FOLDERS.includes(folder)) unsafePath();
+  if (target(ws, folder, filename).stat) fail('output_exists', 'The reserved export destination already exists.', 409);
 }
 
-export function verifyPng(ws, filename, expectedWidth, expectedHeight) {
-  const file = readRegular(ws, 'exports', filename, MAX_PNG_BYTES);
+// A recorded shot: check the container signature and size without reading hundreds of megabytes.
+export function verifyVideo(ws, filename) {
+  const before = target(ws, 'exports', filename);
+  if (!before.stat) fail('video_missing', 'The desktop did not write the reserved video.', 422);
+  if (!isSafeFile(before.stat)) unsafePath();
+  const fd = fs.openSync(before.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!isSafeFile(stat) || !stableFile(stat, before.stat)) changed();
+    if (stat.size > MAX_VIDEO_BYTES) fail('invalid_video', 'The video exceeds the 320 MiB export limit.', 413);
+    const head = Buffer.alloc(12);
+    if (stat.size < 64 || fs.readSync(fd, head, 0, 12, 0) !== 12) fail('invalid_video', 'The video is empty or truncated.', 422);
+    const mp4 = head.toString('latin1', 4, 8) === 'ftyp';
+    const webm = head.readUInt32BE(0) === 0x1a45dfa3;
+    if (!mp4 && !webm) fail('invalid_video', 'The reserved output is not an MP4 or WebM video.', 422);
+    return { bytes: stat.size, format: mp4 ? 'mp4' : 'webm' };
+  } finally { fs.closeSync(fd); }
+}
+
+export function verifyPng(ws, filename, expectedWidth, expectedHeight, folder = 'exports') {
+  if (!OUTPUT_FOLDERS.includes(folder)) unsafePath();
+  const file = readRegular(ws, folder, filename, MAX_PNG_BYTES);
   if (!file) fail('png_missing', 'The desktop did not write the reserved PNG.', 422);
   let dimensions;
   try {

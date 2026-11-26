@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { COMPONENTS, FORMATS, isId, renderBudget, STAGE_CODES } from '../../../src/shared/deck.mjs';
-import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng } from './store.mjs';
+import { COMPONENTS, FORMATS, isId, isShot, renderBudget, SHOT_WINDOW, shotLength, STAGE_CODES, validateDeck } from '../../../src/shared/deck.mjs';
+import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng, verifyVideo } from './store.mjs';
 
 export const WORKER_TTL_MS = 30_000;
 export const RENDER_TIMEOUT_MS = 30_000;
@@ -11,7 +11,9 @@ const workerRE = /^[a-zA-Z0-9_-]{1,128}$/u;
 const tokenRE = /^[a-f0-9]{32}$/u;
 const catalog = new Map(COMPONENTS.map((component) => [component.id, component]));
 const token = () => randomBytes(16).toString('hex');
-const noWorkspace = () => new ShowcaseError('workspace_unavailable', 'Open Showcase in the local desktop and wait for it to connect.', 503);
+// Never tell the model to open or switch anything: on 11-25 this text made an Agent switch the user's Space.
+const noWorkspace = () => new ShowcaseError('workspace_unavailable',
+  'The Showcase desktop helper is not connected. It runs in the background while the Forsion desktop app is open on this computer with a local vault; nothing needs to be opened. Do not switch the user\'s Space or open views for it. Tell the user Showcase needs the Forsion desktop app running, then stop.', 503);
 const conflict = () => new ShowcaseError('workspace_conflict', 'More than one Showcase workspace is active. Keep only the intended workspace open and wait for the others to expire.', 409);
 const expired = () => new ShowcaseError('render_timeout', 'The desktop did not finish this PNG export before its deadline.', 410);
 const revoked = () => new ShowcaseError('invalid_lease', 'This render lease does not exist, has expired, or no longer belongs to this worker.', 410);
@@ -19,6 +21,14 @@ const workerGone = () => new ShowcaseError('worker_released', 'The desktop close
 const cancelled = () => new ShowcaseError('render_cancelled', 'This PNG export was cancelled.', 409);
 const offline = () => new ShowcaseError('engine_inactive', 'The Showcase engine is no longer active.', 503);
 const moved = () => new ShowcaseError('workspace_changed', 'The active Showcase workspace changed while this render was pending.', 409);
+
+function validReport(report) {
+  const text = (v, max) => v === undefined || (typeof v === 'string' && v.length <= max);
+  return !!report && typeof report === 'object' && !Array.isArray(report) && Array.isArray(report.steps) && report.steps.length <= 70 &&
+    Object.keys(report).every((k) => ['steps', 'outline'].includes(k)) && text(report.outline, 16_384) &&
+    report.steps.every((step) => step && typeof step === 'object' && Object.keys(step).every((k) => ['step', 'did', 'target', 'error'].includes(k)) &&
+      Number.isInteger(step.step) && text(step.did, 500) && text(step.target, 500) && text(step.error, 2000));
+}
 
 export function objectArgs(body, keys) {
   if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => !keys.includes(key))) {
@@ -55,7 +65,8 @@ function freshSnapshot(ws) {
   return checked;
 }
 
-export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeoutMs = RENDER_TIMEOUT_MS } = {}) {
+// timeoutMs overrides the budget of pages without window blocks (tests); production uses renderBudget.
+export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeoutMs } = {}) {
   const users = new Map();
   let closed = false;
 
@@ -151,19 +162,32 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
       if (job.owner || !sameWorkspace(job.ws, ws) || !job.required.every((id) => have.has(id))) continue;
       try {
         if (!isBoundWorkspace(job.ws, ws)) throw moved();
-        ensureUnusedOutput(ws, job.filename);
+        ensureUnusedOutput(ws, job.filename, job.folder);
       } catch (error) { settle(state, job, error); throw error; }
       if (job.deadlineAt <= now()) { settle(state, job, expired()); continue; }
       // Synchronous assignment: overlapping polls cannot both claim the same job.
       job.owner = id;
       job.lease = token();
       job.claimedWorkspace = ws;
-      return { job: { id: job.id, lease: job.lease, deck: job.deck, pageId: job.pageId, ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
+      return { job: { id: job.id, lease: job.lease, kind: job.kind, ...(job.trial ? { trial: job.trial } : { deck: job.deck, pageId: job.pageId }), ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
     }
     return { job: null };
   }
 
-  function render(user, { id, pageId, theme, locale }, signal) {
+  function queue(state, job, budget, signal) {
+    job.deadlineAt = now() + budget;
+    return new Promise((resolve, reject) => {
+      Object.assign(job, { resolve, reject, signal });
+      job.timer = setTimeout(() => settle(state, job, expired()), budget);
+      job.onAbort = () => settle(state, job, cancelled());
+      state.jobs.set(job.id, job);
+      signal?.addEventListener('abort', job.onAbort, { once: true });
+      if (signal?.aborted) job.onAbort();
+    });
+  }
+
+  // kind: 'png' for a still page, 'video' for a shot page.
+  function render(user, { id, pageId, theme, locale }, signal, kind = 'png') {
     if (!isId(id) || !isId(pageId)) fail('invalid_id', 'Use a deck ID and a page ID, not a path.');
     if (theme !== undefined && theme !== 'light' && theme !== 'dark') fail('invalid_theme', 'Choose light or dark.');
     if (locale !== undefined && locale !== 'zh' && locale !== 'en') fail('invalid_locale', 'Choose zh or en.');
@@ -173,7 +197,9 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const { deck } = readDeck(ws, id);
     const page = deck.pages.find((page) => page.id === pageId);
     if (!page) fail('page_not_found', 'No page in this deck has that ID.', 404);
-    const blocks = page.blocks.filter((block) => block.kind === 'native');
+    if (kind === 'png' && isShot(page)) fail('wrong_output', 'This page is a shot, which becomes a video. Use showcase_render_video for it.', 422);
+    if (kind === 'video' && !isShot(page)) fail('wrong_output', 'This page is a still image. Use showcase_render_png, or add a page with kind "shot" for a video.', 422);
+    const blocks = isShot(page) ? [] : page.blocks.filter((block) => block.kind === 'native');
     for (const block of blocks) {
       if (catalog.get(block.component)?.export !== 'dom') {
         fail('component_not_exportable', `Block ${block.id}: ${block.component} cannot be exported in Showcase v1.`, 422);
@@ -188,22 +214,32 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     }
     const jobId = token();
     // Keep names under the filesystem component limit even at maximum deck/page ID length.
-    const filename = `${id.slice(0, 48)}-${pageId.slice(0, 48)}-${jobId}.png`;
+    const filename = `${id.slice(0, 48)}-${pageId.slice(0, 48)}-${jobId}.${kind === 'video' ? 'mp4' : 'png'}`;
     ensureUnusedOutput(ws, filename);
-    const output = `${ws.workFolder}/exports/${filename}`;
-    const [width, height] = FORMATS[page.format];
-    const hasWindows = page.blocks.some(block => block.kind === 'window');
-    const budget = hasWindows ? renderBudget(page) : timeoutMs;
-    const deadlineAt = now() + budget;
+    const [width, height] = isShot(page) ? (page.window ?? SHOT_WINDOW) : FORMATS[page.format];
+    const hasWindows = isShot(page) || page.blocks.some(block => block.kind === 'window');
+    const budget = hasWindows ? renderBudget(page) : timeoutMs ?? renderBudget(page);
     const overrides = { ...(theme === undefined ? {} : { theme }), ...(locale === undefined ? {} : { locale }) };
-    return new Promise((resolve, reject) => {
-      const job = { id: jobId, ws, filename, output, deck, pageId, overrides, required, width: 2 * width, height: 2 * height, deadlineAt, hasWindows, resolve, reject, signal };
-      job.timer = setTimeout(() => settle(state, job, expired()), budget);
-      job.onAbort = () => settle(state, job, cancelled());
-      state.jobs.set(job.id, job);
-      signal?.addEventListener('abort', job.onAbort, { once: true });
-      if (signal?.aborted) job.onAbort();
-    });
+    return queue(state, { id: jobId, kind, ws, folder: 'exports', filename, output: `${ws.workFolder}/exports/${filename}`,
+      deck, pageId, overrides, required, width: 2 * width, height: 2 * height, hasWindows }, budget, signal);
+  }
+
+  // Try steps in a throwaway stage: nothing is saved but one screenshot of where the steps ended.
+  function trySteps(user, { stage, setup = [], steps, theme = 'light', locale = 'zh', window }, signal) {
+    const page = { id: 'try', kind: 'shot', theme, locale, stage, setup, steps, ...(window === undefined ? {} : { window }) };
+    try { validateDeck({ version: 1, id: 'try', title: 'try', data: {}, pages: [page] }); } catch (error) {
+      fail('invalid_steps', `These steps do not match the Showcase stage schema: ${String(error.message).slice(0, 300).replace(/^page\.try\./u, '')}`);
+    }
+    if (signal?.aborted) throw cancelled();
+    const { state, ws } = active(user);
+    if (state.jobs.size >= MAX_JOBS) fail('render_queue_full', 'The Showcase render queue is full. Retry after the current exports finish.', 429);
+    const jobId = token();
+    const filename = `${jobId}.png`;
+    ensureUnusedOutput(ws, filename, '.try');
+    const [width, height] = page.window ?? SHOT_WINDOW;
+    const budget = Math.min(300_000, 60_000 + 4_000 * (setup.length + steps.length) + shotLength(page));
+    return queue(state, { id: jobId, kind: 'try', ws, folder: '.try', filename, output: `${ws.workFolder}/.try/${filename}`,
+      trial: page, overrides: {}, required: [], width: 2 * width, height: 2 * height, hasWindows: true }, budget, signal);
   }
 
   function release(user, body) {
@@ -213,19 +249,21 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const state = getState(user, true);
     state.workers.delete(id);
     for (const job of state.jobs.values()) if (job.owner === id) settle(state, job, workerGone());
-    state.released.set(id, now() + Math.max(workerTtlMs, timeoutMs, 5000));
+    state.released.set(id, now() + Math.max(workerTtlMs, timeoutMs ?? RENDER_TIMEOUT_MS, 5000));
     if (state.released.size > 256) state.released.delete(state.released.keys().next().value);
     sweep(state);
     return { ok: true };
   }
 
   function finish(user, body) {
-    objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error', 'code', 'blockId']);
+    objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error', 'code', 'blockId', 'durationMs', 'report']);
     const worker = workerId(body.workerId);
     if (typeof body.id !== 'string' || !tokenRE.test(body.id) || typeof body.lease !== 'string' || !tokenRE.test(body.lease) || typeof body.ok !== 'boolean' ||
         (body.warnings !== undefined && (!Array.isArray(body.warnings) || body.warnings.length > 16 || body.warnings.some((w) => typeof w !== 'string' || w.length > 16_384))) ||
         (body.error !== undefined && (typeof body.error !== 'string' || body.error.length > 16_384)) ||
-        ((body.code !== undefined || body.blockId !== undefined) && (body.ok || !STAGE_CODES.includes(body.code) || !isId(body.blockId)))) fail('invalid_finish', 'Invalid render receipt. Send JSON metadata only.');
+        ((body.code !== undefined || body.blockId !== undefined) && (body.ok || !STAGE_CODES.includes(body.code) || !isId(body.blockId))) ||
+        (body.durationMs !== undefined && (!Number.isInteger(body.durationMs) || body.durationMs < 0 || body.durationMs > 600_000)) ||
+        (body.report !== undefined && !validReport(body.report))) fail('invalid_finish', 'Invalid render receipt. Send JSON metadata only.');
     const state = getState(user);
     if (!state) throw revoked();
     if (sweep(state).conflicted) throw conflict();
@@ -234,6 +272,15 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     try {
       const ws = freshSnapshot(job.claimedWorkspace);
       const warnings = (body.warnings ?? []).map((warning) => safeMessage(warning, ws)).filter(Boolean);
+      if (job.kind === 'try') {
+        // A failed try is still an answer: which step failed and what the window showed by then.
+        if (!body.report) fail('invalid_finish', 'A try receipt needs a report.');
+        const steps = body.report.steps.map((step) => Object.fromEntries(Object.entries(step).map(([k, v]) => [k, typeof v === 'string' ? safeMessage(v, ws) : v])));
+        const outline = safeMessage(body.report.outline ?? '', ws).slice(0, 12_000);
+        const shot = body.ok ? verifyPng(ws, job.filename, job.width, job.height, '.try') : null;
+        settle(state, job, null, { completed: body.ok, steps, outline, ...(body.ok ? { screenshot: job.output, width: shot.width, height: shot.height } : { error: safeMessage(body.error ?? 'The stage stopped.', ws) }) });
+        return { ok: true };
+      }
       if (!body.ok) {
         const detail = body.error ? safeMessage(body.error, ws) : '';
         if (body.code !== undefined) {
@@ -247,6 +294,13 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
         settle(state, job, new ShowcaseError('render_failed', detail || 'The desktop could not render this page.', 422));
         return { ok: true };
       }
+      if (job.kind === 'video') {
+        if (body.durationMs === undefined) fail('invalid_finish', 'A video receipt needs its duration.');
+        const video = verifyVideo(ws, job.filename);
+        if (job.deadlineAt <= now()) throw expired();
+        settle(state, job, null, { ok: true, path: job.output, width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings, workspaceKey: workspaceKey(ws) });
+        return { ok: true };
+      }
       const png = verifyPng(ws, job.filename, job.width, job.height);
       if (job.deadlineAt <= now()) throw expired();
       settle(state, job, null, { ok: true, path: job.output, ...png, warnings, workspaceKey: workspaceKey(ws) });
@@ -258,7 +312,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   }
 
   return {
-    active, components, poll, render, finish, release,
+    active, components, poll, render, trySteps, finish, release,
     close() {
       closed = true;
       for (const state of users.values()) for (const job of state.jobs.values()) settle(state, job, offline());

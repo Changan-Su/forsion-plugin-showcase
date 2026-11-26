@@ -18,7 +18,7 @@ const bundleId = 'showcase';
 const engineId = 'showcase-engine';
 const agentSlug = 'showcase-director';
 const skillSlug = 'showcase-design';
-const toolNames = ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png'].map((s) => `showcase_${s}`);
+const toolNames = ['components', 'list_decks', 'read_deck', 'save_deck', 'render_png', 'render_video', 'try_steps'].map((s) => `showcase_${s}`);
 const route = `/extensions/${bundleId}/${engineId}`;
 const sandboxExec = '/usr/bin/sandbox-exec';
 
@@ -282,7 +282,7 @@ async function main(opts, live) {
       check('empty plugins; real session/run/tool_result via local scripted inference (--preflight, no Showcase product test)');
       return;
     }
-    check('bundle discovery, enabled engine, five tool registrations');
+    check(`bundle discovery, enabled engine, ${toolNames.length} tool registrations`);
     const { agents } = await api('/agent/agents');
     assert(agents.some((a) => a.slug === agentSlug), 'director not discovered');
     assert(await exists(path.join(tangu, 'agents', agentSlug, 'SOUL.md')), 'director not seeded in the temporary engine home');
