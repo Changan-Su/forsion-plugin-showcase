@@ -210,7 +210,8 @@ function validateShot(p, at) {
   need(shotLength(p) <= MAX_SHOT_MS, `${at}.steps`, `holds and waits add up to more than ${MAX_SHOT_MS / 1000} seconds; split the shot`);
 }
 export const isShot = (page) => page?.kind === 'shot';
-export const shotHold = (step) => step.hold ?? (step.action === 'wait' ? 0 : 600);
+// Default 900 ms: a click needs about that long for the pointer to glide over and the click ring to fade.
+export const shotHold = (step) => step.hold ?? (step.action === 'wait' ? 0 : 900);
 // The planned lingering time (holds + waits), not the time the stage takes to act.
 export const shotLength = (page) => page.steps.reduce((ms, s) => ms + shotHold(s) + (s.action === 'wait' ? s.ms : 0), 1200);
 

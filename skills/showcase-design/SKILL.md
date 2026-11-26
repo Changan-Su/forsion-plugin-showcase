@@ -62,16 +62,17 @@ One feature per page. Use one short headline, clear margins and strong contrast.
 
 ## Shots (videos)
 
-A shot records one real Forsion window in the demo stage while it acts out the steps, like the What's new clips on forsion.net: silent, looping, 10–20 seconds of action, starting on the action. Fields: `id`, `kind: "shot"`, `theme`, `locale`, `stage` (same as a window block), optional `title`, `window: [width, height]` in CSS px (default `[1440, 900]`, recorded at 2×, so 2880 × 1800), optional `setup` (steps before recording starts, such as opening the right note), `steps` (1–40, recorded) and `cursor` (default `true`: a pointer moves to each click). A shot step may add `hold` (ms to linger after it; default 600) and `cut: true` (leave that step out where the host can pause a recording). `{action:"wait", ms}` lingers without acting. Total holds and waits stay under 60 seconds; each step also takes about 1.5 seconds for the stage to settle. Text appears at once, as the clips cut typing anyway.
+A shot records one real Forsion window in the demo stage while it acts out the steps, like the What's new clips on forsion.net: silent, looping, 10–20 seconds of action, starting on the action. Fields: `id`, `kind: "shot"`, `theme`, `locale`, `stage` (same as a window block), optional `title`, `window: [width, height]` in CSS px (default `[1440, 900]`, recorded at 2×, so 2880 × 1800), optional `setup` (steps before recording starts, such as opening the right note), `steps` (1–40, recorded) and `cursor` (default `true`: a pointer moves to each click). A shot step may add `hold` (ms its result stays in the video; default 900) and `cut: true` (leave that step out where the host can pause a recording). Where the host can pause (2026-11-26+), the stage's settle time after each step (about 1.5 seconds) is cut, so the clip is roughly the sum of the holds; older hosts record the settle too and linger `hold` after it. `{action:"wait", ms}` lingers without acting. Total holds and waits stay under 60 seconds. Text appears at once, as the clips cut typing anyway.
 
 Sample: a line in a note becomes a dated task (zh stage).
 
 ```json
 {"id":"todo","kind":"shot","theme":"light","locale":"zh","stage":{"fixture":"workspace","plugins":["forsion-calendar"],"engine":"scripted","clock":"2026-11-20T10:00"},
  "setup":[{"action":"space","id":"amadeus"},{"action":"press","key":"Mod+P"},{"action":"type","text":"Launch brief"},{"action":"press","key":"Enter"}],
- "steps":[{"action":"click","target":"See Storyboard and Asset checklist."},{"action":"press","key":"End"},{"action":"press","key":"Enter"},
+ "steps":[{"action":"click","target":"See Storyboard and Asset checklist."},{"action":"press","key":"End","cut":true,"hold":0},{"action":"press","key":"Enter"},
   {"action":"type","text":"Confirm the release notes before Friday.","append":true,"hold":400},
-  {"action":"type","text":" /加入待办","append":true,"hold":900},{"action":"press","key":"Enter","hold":900},{"action":"press","key":"Enter","hold":1500}]}
+  {"action":"type","text":" /加入待办","append":true,"hold":900},{"action":"press","key":"Enter","hold":900},
+  {"action":"press","key":"ArrowDown","hold":500},{"action":"press","key":"Enter","hold":1500}]}
 ```
 
 Report the returned path, pixel size and duration. Watch for a step that did nothing (the outline from `showcase_try_steps` tells you); do not claim the flow worked unless the final outline or a frame shows it.

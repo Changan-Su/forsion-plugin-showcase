@@ -205,15 +205,32 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
       stage = await openFor(ctx, page, theme, locale);
       for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal); }
       rec = await stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' });
-      // Older hosts cannot pause a recording: a cut step is then recorded like any other.
+      // Hosts that can pause a recording (2026-11-26+) show each step for its hold and cut the rest of the stage's
+      // settle time (about 1.5 s per action), so the clip moves at the pace of the What's new clips. Older hosts record
+      // everything: the hold then lingers after the settle, and a cut step is recorded like any other.
       const canCut = typeof rec.pause === 'function' && typeof rec.resume === 'function';
       for (const [i, step] of page.steps.entries()) {
         signal?.throwIfAborted();
-        const cut = step.cut === true && canCut;
-        if (cut) await rec.pause();
-        await act(stage, step, i + 1, signal);
-        if (cut) await rec.resume();
+        if (!canCut || step.action === 'wait') {
+          await act(stage, step, i + 1, signal);
+          await pause(shotHold(step), signal);
+          continue;
+        }
+        if (step.cut === true) {
+          await rec.pause();
+          await act(stage, step, i + 1, signal);
+          await rec.resume();
+          await pause(shotHold(step), signal);
+          continue;
+        }
+        let acted = false;
+        const acting = act(stage, step, i + 1, signal);
+        acting.then(() => { acted = true; }, () => { acted = true; });
         await pause(shotHold(step), signal);
+        if (acted) { await acting; continue; }
+        await rec.pause();
+        await acting; // a failure leaves the recording paused; the finally below stops it
+        await rec.resume();
       }
       await pause(1200, signal);
       const video = await rec.stop(); rec = null;

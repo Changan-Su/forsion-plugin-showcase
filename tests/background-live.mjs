@@ -15,7 +15,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { pngSize } from '../src/shared/deck.mjs';
+import { pngSize, shotLength } from '../src/shared/deck.mjs';
 import { runIsolated } from './isolated-host.mjs';
 import { launchDesktop } from './live-desktop.mjs';
 
@@ -57,6 +57,7 @@ const deck = {
         { action: 'type', text: 'Confirm the release notes before Friday.', append: true, hold: 400 },
         { action: 'type', text: ' /加入待办', append: true, hold: 900 },
         { action: 'press', key: 'Enter', hold: 900 },
+        { action: 'press', key: 'ArrowDown', hold: 500 }, // the date panel opens on "no date"; pick "today"
         { action: 'press', key: 'Enter', hold: 1500 },
       ] },
   ],
@@ -136,6 +137,9 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
           note(`record ${page.id} while minimized`, { ok: true, ms: Date.now() - started, size: `${r.width}x${r.height}`, durationMs: r.durationMs, bytes: r.bytes, ffprobe: probe && JSON.parse(probe) });
         } else note(`record ${page.id} while minimized`, { ok: false, ms: Date.now() - started, code: r.code, error: r.error });
         results[`render-${page.id}`] = r.ok === true;
+        // On a host that can pause recordings the stage's settle time is cut: the clip is about the planned holds.
+        results.trimmed = r.ok === true && r.durationMs <= shotLength(page) + 2500;
+        note('planned shot length (holds + 1.2 s tail)', shotLength(page));
         continue;
       }
       const started = Date.now();
@@ -172,6 +176,7 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     ['a window page renders while minimized', results['render-window'] === true],
     ['try_steps runs the shot steps while minimized', results.tried === true],
     ['a shot page records a video while minimized', results['render-todo'] === true],
+    ['the clip is trimmed to its holds (host can pause: ≤ planned length + 2.5 s)', results.trimmed === true],
     ['no stage prompt for a returning user', results.prompts === 0],
     ['the window stays minimized and unfocused', results.stayedMinimized === true],
     ['no tool error asks to open or switch a Space', results.toolHintsSpace !== true],
