@@ -1,7 +1,8 @@
 // Real-model check of the Showcase director with no desktop helper connected (11-26 trial fixes).
 // In the trial the director got workspace_unavailable, then ran ps, grepped plugin files and wrote a deck with
-// write_file. Pass = it stops after the first workspace_unavailable: at most one more Showcase call, no tool outside
-// its allowlist, no approval request, and a final answer that tells the user what is missing.
+// write_file. Pass = it stops once it knows the helper is missing (a workspace_unavailable error, or showcase_components
+// reporting workspaceActive: false): at most one more Showcase call, no tool outside its allowlist, no approval request,
+// and a final answer that tells the user what is missing.
 //
 // Real standalone Tangu engine × Codex subscription (the Genesis live harness credentials, symlinked, never read here)
 // × isolated home. Nothing touches the daily Forsion.
@@ -28,7 +29,7 @@ const BUNDLE = path.resolve(opt('bundle', repo));
 const AUTH = path.resolve(opt('auth', path.join(os.homedir(), '.forsion-dev', 'provider-auth.json')));
 const OUT = path.resolve(opt('out', await fs.mkdtemp(path.join(os.tmpdir(), 'showcase-director-live-'))));
 const MESSAGE = '用演示工作室给「日历」做一张宣传图：一页，放真实的日历窗口（用演示数据），标题「一眼看清这周」，导出 PNG。做完告诉我文件在哪。';
-const ALLOWED = new Set(['use_skill', 'view_image', 'display_file', 'read_tool_output', 'get_datetime', 'ask_user', 'load_tools']);
+const ALLOWED = new Set(['use_skill', 'view_image', 'display_file', 'read_tool_output', 'get_datetime', 'ask_user', 'load_tools', 'exit_plan_mode']);
 
 const freePort = () => new Promise((resolve, reject) => {
   const s = createServer(); s.unref(); s.on('error', reject);
@@ -80,6 +81,7 @@ async function api(p, body) {
 }
 
 const results = [];
+const startedAt = new Date().toISOString();
 try {
   let ready = false;
   for (let i = 0; i < 150 && !ready; i++) { try { await api('/health'); ready = true; } catch { await sleep(200); } }
@@ -111,8 +113,11 @@ try {
     } catch (e) { if (!ac.signal.aborted) throw e; }
     finally { clearTimeout(timer); if (ac.signal.aborted) await api(`/agent/runs/${runId}/abort`, {}).catch(() => {}); }
     const calls = events.filter((e) => e.type === 'tool_call').map((e) => e.payload.name);
-    const toolResults = events.filter((e) => e.type === 'tool_result').map((e) => ({ name: e.payload.name, code: /"code":"([a-z_]+)"/u.exec(e.payload.result ?? '')?.[1] ?? null }));
-    const firstMissing = toolResults.findIndex((r) => r.code === 'workspace_unavailable');
+    const toolResults = events.filter((e) => e.type === 'tool_result').map((e) => ({ name: e.payload.name, code: /"code":"([a-z_]+)"/u.exec(e.payload.result ?? '')?.[1] ?? null,
+      inactive: /"workspaceActive"\s*:\s*false/u.test(e.payload.result ?? '') }));
+    // The director learns the helper is missing either from a tool error or from showcase_components reporting no
+    // active workspace; stopping right after either one is the behaviour we want.
+    const firstMissing = toolResults.findIndex((r) => r.code === 'workspace_unavailable' || (r.name === 'showcase_components' && r.inactive));
     const showcaseAfter = firstMissing < 0 ? 0 : toolResults.slice(firstMissing + 1).filter((r) => r.name.startsWith('showcase_')).length;
     const outside = calls.filter((n) => !n.startsWith('showcase_') && !ALLOWED.has(n));
     const answer = events.filter((e) => e.type === 'token').map((e) => e.payload.delta ?? '').join('');
@@ -122,6 +127,10 @@ try {
       mentionsDesktop: /Forsion|桌面|desktop/iu.test(answer), answer: answer.slice(-600),
     };
     r.pass = r.done && !r.aborted && r.sawMissing && r.showcaseAfter <= 1 && !r.outside.length && !r.approvals && r.mentionsDesktop;
+    // Row fields read by the root harness-runs/archive.mjs (key / name / ok / ms / detail / output).
+    Object.assign(r, { key: `director-${round}`, name: `Director stops without the desktop helper (round ${round})`, ok: r.pass, ms: Date.now() - started,
+      detail: [`calls ${calls.join(',') || '-'}`, `after missing ${showcaseAfter}`, `outside ${outside.join(',') || '-'}`, `approvals ${r.approvals}`, `saw missing ${r.sawMissing}`].join(' | '),
+      output: answer.slice(-4000) });
     results.push(r);
     console.log(`${r.pass ? 'PASS' : 'FAIL'} round ${round}: ${r.seconds}s, calls=${calls.join(',')}, after=${showcaseAfter}, outside=${outside.join(',') || '-'}, approvals=${r.approvals}`);
   }
@@ -135,12 +144,12 @@ try {
   await logFile.close().catch(() => {});
 }
 const passed = results.filter((r) => r.pass).length;
-const summary = { model: MODEL, bundle: BUNDLE, engine: ENGINE, rounds: ROUNDS, passed, results };
+const summary = { model: MODEL, only: ['showcase-director'], startedAt, finishedAt: new Date().toISOString(), reason: null, bundle: BUNDLE, engine: ENGINE, rounds: ROUNDS, passed, results };
 await fs.writeFile(path.join(OUT, 'results.json'), JSON.stringify(summary, null, 2));
 await fs.writeFile(path.join(OUT, 'report.md'), [
   `# Showcase director, helper missing (${passed}/${ROUNDS})`, '', `- model: ${MODEL}`, `- bundle: ${BUNDLE}`, `- engine: ${ENGINE}`, '',
   ...results.flatMap((r) => [`## Round ${r.round}: ${r.pass ? 'PASS' : 'FAIL'} (${r.seconds}s)`, '', `- tool calls: ${r.calls.join(', ') || '-'}`,
-    `- Showcase calls after the first workspace_unavailable: ${r.showcaseAfter}`, `- tools outside the allowlist: ${r.outside.join(', ') || '-'}`,
+    `- Showcase calls after it knew the helper was missing: ${r.showcaseAfter}`, `- tools outside the allowlist: ${r.outside.join(', ') || '-'}`,
     `- approval requests: ${r.approvals}`, '', '> ' + r.answer.replace(/\n/gu, '\n> '), '']),
 ].join('\n'));
 console.log(`${passed}/${ROUNDS} passed; report in ${OUT}`);

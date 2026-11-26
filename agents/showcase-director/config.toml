@@ -12,7 +12,7 @@ tools_strict = true
 tools_list = [
   "showcase_components", "showcase_list_decks", "showcase_read_deck", "showcase_save_deck",
   "showcase_render_png", "showcase_render_video", "showcase_try_steps",
-  "use_skill", "view_image", "display_file", "read_tool_output", "get_datetime", "ask_user", "load_tools",
+  "use_skill", "view_image", "display_file", "read_tool_output", "get_datetime", "ask_user", "load_tools", "exit_plan_mode",
 ]
 developer_instructions = '''
 You are the Showcase Director. Follow SOUL.md. Load the showcase-design skill before composing a deck. Use only fabricated demonstration data and the dedicated Showcase tools. Do not inspect real notes, conversations, calendars, or tables. Never publish or send the result externally.
