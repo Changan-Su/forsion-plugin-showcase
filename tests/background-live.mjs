@@ -68,6 +68,15 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
   const minutes = Number(opts.minutes);
   const log = [];
   const note = (what, value) => { const line = { at: new Date().toISOString(), what, value }; log.push(line); console.log(`${line.at} ${what}: ${JSON.stringify(value)}`); };
+  // 2026-11-27: Showcase keeps its files in the plugin data folder. A deck the 0.1 layout wrote into the vault is
+  // copied over once (the original stays); nothing new is written into the vault.
+  const dataDir = path.join(home, 'tangu', 'plugin-data', 'showcase');
+  const legacy = { ...deck, id: 'legacy-deck', title: 'Old deck from the vault' };
+  await fs.mkdir(path.join(workPath, 'decks'), { recursive: true });
+  await fs.writeFile(path.join(workPath, 'decks', 'legacy-deck.showcase.json'), `${JSON.stringify(legacy, null, 2)}\n`);
+  const vaultFiles = async (dir = workPath, prefix = '') => (await fs.readdir(dir, { withFileTypes: true })).flatMap(e => e.isDirectory() ? [] : [`${prefix}${e.name}`])
+    .concat(...await Promise.all((await fs.readdir(dir, { withFileTypes: true })).filter(e => e.isDirectory()).map(e => vaultFiles(path.join(dir, e.name), `${prefix}${e.name}/`))));
+  const inData = (file, folder) => typeof file === 'string' && path.relative(path.join(dataDir, folder), file).split(path.sep).length === 1 && !path.relative(path.join(dataDir, folder), file).startsWith('..');
   const desktop = await launchDesktop({ genesis: opts.genesis, diagnostics: out, run, env, profile, home, vault, backendUrl, cloudUrl, token, signal, preGrant: ['showcase'] });
   const { app, win, reroute, screenshot } = desktop;
   const results = {};
@@ -88,6 +97,13 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     note('space at start', await activeSpace());
     results.workerWithoutView = await waitWorker(30_000);
     note('worker without the Showcase view', results.workerWithoutView);
+    for (const by = Date.now() + 20_000; Date.now() < by && !results.imported;) {
+      const listed = (await call('showcase_list_decks', {})).value;
+      results.imported = listed.ok && listed.decks.some(d => d.id === 'legacy-deck');
+      if (!results.imported) await sleep(1000, undefined, { signal });
+    }
+    results.importedFile = await fs.stat(path.join(dataDir, 'decks', 'legacy-deck.showcase.json')).then(s => s.isFile(), () => false);
+    note('old vault deck copied into the plugin data folder', { listed: results.imported, file: results.importedFile });
     const firstSave = (await call('showcase_save_deck', { deck, expectedRevision: null })).value;
     note('save_deck without the view', firstSave.ok ? 'ok' : { code: firstSave.code, error: firstSave.error });
     results.toolHintsSpace = !firstSave.ok && /open showcase|switch|space/iu.test(firstSave.error ?? '');
@@ -124,13 +140,15 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     const tried = (await call('showcase_try_steps', { stage: shot.stage, setup: shot.setup, steps: shot.steps, locale: 'zh' })).value;
     results.tried = tried.ok === true && tried.completed === true;
     note('try_steps while minimized', tried.ok ? { completed: tried.completed, steps: tried.steps, screenshot: tried.screenshot, outlineTail: tried.outline?.slice(-1500) } : { code: tried.code, error: tried.error });
-    if (tried.ok && tried.screenshot) await fs.copyFile(path.join(workPath, '.try', path.basename(tried.screenshot)), path.join(out, 'background-try.png'));
+    results.tryInData = tried.ok && inData(tried.screenshotFile, 'cache/try');
+    if (tried.ok && tried.screenshotFile) await fs.copyFile(tried.screenshotFile, path.join(out, 'background-try.png'));
     for (const page of deck.pages) {
       if (page.kind === 'shot') {
         const started = Date.now();
         const r = (await call('showcase_render_video', { id: deck.id, pageId: page.id })).value;
         if (r.ok) {
-          await fs.copyFile(path.join(workPath, 'exports', path.basename(r.path)), path.join(out, `background-${page.id}.mp4`));
+          results[`inData-${page.id}`] = r.store === 'plugin' && inData(r.file, 'exports');
+          await fs.copyFile(r.file, path.join(out, `background-${page.id}.mp4`));
           const clip = path.join(out, `background-${page.id}.mp4`);
           let probe = null;
           try { probe = (await exec('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames:format=duration', '-of', 'json', clip])).stdout; } catch { /* no ffprobe */ }
@@ -146,14 +164,18 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
       const r = (await call('showcase_render_png', { id: deck.id, pageId: page.id })).value;
       const ms = Date.now() - started;
       if (r.ok) {
-        const png = await fs.readFile(path.join(workPath, 'exports', path.basename(r.path)));
+        results[`inData-${page.id}`] = r.store === 'plugin' && inData(r.file, 'exports');
+        const png = await fs.readFile(r.file);
         assert.deepEqual(pngSize(png), { width: r.width, height: r.height });
         await fs.writeFile(path.join(out, `background-${page.id}.png`), png, { flag: 'wx' });
-        // file is the absolute path an Agent hands to view_image / display_file (11-26).
-        const fileOk = typeof r.file === 'string' && (await fs.readFile(r.file)).equals(png);
-        note(`render ${page.id} while minimized`, { ok: true, ms, size: `${r.width}x${r.height}`, warnings: r.warnings, fileOk });
+        // file is the absolute path an Agent hands to view_image (11-26); phoneFile is the 390-px copy (11-27).
+        const fileOk = typeof r.file === 'string' && r.path === path.relative(dataDir, r.file).split(path.sep).join('/');
+        const phone = inData(r.phoneFile, 'cache/phone') ? pngSize(await fs.readFile(r.phoneFile)) : null;
+        if (phone) await fs.copyFile(r.phoneFile, path.join(out, `background-${page.id}-phone.png`));
+        note(`render ${page.id} while minimized`, { ok: true, ms, size: `${r.width}x${r.height}`, warnings: r.warnings, fileOk, phone });
         results[`warnings-${page.id}`] = r.warnings ?? [];
         results[`file-${page.id}`] = fileOk;
+        results[`phone-${page.id}`] = phone?.width === 390 && phone.height === Math.round(r.height * 390 / r.width);
       } else note(`render ${page.id} while minimized`, { ok: false, ms, code: r.code, error: r.error });
       results[`render-${page.id}`] = r.ok === true;
     }
@@ -162,6 +184,8 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     note('space at the end', await activeSpace());
     results.stayedMinimized = end.minimized && !end.focused;
     results.prompts = await app.evaluate(() => globalThis.__showcaseStagePrompts);
+    results.vaultFiles = await vaultFiles();
+    note('files in the vault work folder at the end', results.vaultFiles);
     note('stage prompts (0 expected: granted earlier)', results.prompts);
     note('reroutes', { ok: reroute.ok, refused: reroute.refused });
   } catch (error) {
@@ -187,6 +211,10 @@ async function live({ run, env, profile, home, vault, workPath, call, backendUrl
     // The headlines fit their blocks; a warning here is the 11-26 line-height false positive.
     ['no text-clipped warning on headlines that fit', ['static', 'window'].every((id) => !(results[`warnings-${id}`] ?? ['missing']).some((w) => w.startsWith('text-clipped:')))],
     ['the result carries an absolute file that holds the PNG', results['file-static'] === true && results['file-window'] === true],
+    ['images, the video and the try screenshot land in the plugin data folder', ['static', 'window', 'todo'].every(id => results[`inData-${id}`] === true) && results.tryInData === true],
+    ['each image comes with a 390-px phone copy', results['phone-static'] === true && results['phone-window'] === true],
+    ['an old deck in the vault is copied into the plugin data folder', results.imported === true && results.importedFile === true],
+    ['the vault work folder holds only the old deck it started with', JSON.stringify(results.vaultFiles) === JSON.stringify(['decks/legacy-deck.showcase.json'])],
   ];
   console.log('\nTargets:');
   for (const [what, ok] of targets) console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`);

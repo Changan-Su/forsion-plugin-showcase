@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { COMPONENTS, FORMATS, isId, isShot, renderBudget, SHOT_WINDOW, shotLength, tryShotSize, STAGE_CODES, validateDeck } from '../../../src/shared/deck.mjs';
-import { createWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameWorkspace, ShowcaseError, verifyPng, verifyVideo } from './store.mjs';
+import { createDataWorkspace, ensureUnusedOutput, fail, isBoundWorkspace, readDeck, sameDataFolder, sameWorkspace, ShowcaseError, verifyPng, verifyVideo } from './store.mjs';
 
 export const WORKER_TTL_MS = 30_000;
 export const RENDER_TIMEOUT_MS = 30_000;
@@ -14,7 +14,10 @@ const catalog = new Map(COMPONENTS.map((component) => [component.id, component])
 const token = () => randomBytes(16).toString('hex');
 // Never tell the model to open or switch anything: on 11-25 this text made an Agent switch the user's Space.
 const noWorkspace = () => new ShowcaseError('workspace_unavailable',
-  'The Showcase desktop helper is not connected. It runs in the background while the Forsion desktop app is open on this computer with a local vault; nothing needs to be opened. Do not switch the user\'s Space or open views for it. This is not something to debug: do not inspect processes, logs or plugin files, do not wait and retry, and do not write decks with other tools. Tell the user in one or two sentences that Showcase needs the Forsion desktop app open on this computer, then end your turn.', 503);
+  'The Showcase desktop helper is not connected. It runs in the background while the Forsion desktop app is open on this computer; nothing needs to be opened. Do not switch the user\'s Space or open views for it. This is not something to debug: do not inspect processes, logs or plugin files, do not wait and retry, and do not write decks with other tools. Tell the user in one or two sentences that Showcase needs the Forsion desktop app open on this computer, then end your turn.', 503);
+// The two halves update at different moments: the engine on a backend restart, the desktop on a window reload.
+const outdated = () => new ShowcaseError('desktop_outdated',
+  'The Showcase desktop helper in the Forsion window is older than its engine. This is not something to debug: tell the user in one sentence to reload the Forsion window once (View > Reload), then end your turn.', 503);
 const conflict = () => new ShowcaseError('workspace_conflict', 'More than one Showcase workspace is active. Keep only the intended workspace open and wait for the others to expire.', 409);
 const expired = () => new ShowcaseError('render_timeout', 'The desktop did not finish this PNG export before its deadline.', 410);
 const revoked = () => new ShowcaseError('invalid_lease', 'This render lease does not exist, has expired, or no longer belongs to this worker.', 410);
@@ -43,16 +46,14 @@ function workerId(value) {
   return value;
 }
 
-export function workspaceKey(ws) {
-  // A comparison key for the desktop card, not an authentication secret. Keep this
-  // byte-for-byte in sync with the desktop's SHA-256 of the host workspace snapshot.
-  return createHash('sha256').update(JSON.stringify([ws.root, ws.workFolder])).digest('hex').slice(0, 24);
-}
-
-// The output's absolute path, for view_image / display_file: they resolve a relative path against the session's
-// working directory, not the vault, so the vault-relative `path` alone came back "file not found" (11-26 daily run).
-// The model already has the vault path from the app's context; error text from the desktop stays scrubbed below.
-const outputFile = (ws, rel) => path.join(ws.reportedRoot, ...rel.split('/'));
+// The output's absolute path, for view_image: it resolves a relative path against the session's working directory,
+// so a relative `path` alone came back "file not found" (11-26 daily run). display_file cannot show files in the
+// plugin data folder (the chat's file reader only opens the vault, workspace and session folders); the result cards
+// show them instead.
+const outputFile = (ws, rel) => path.join(ws.rootPath, ...rel.split('/'));
+// A phone shows a page about 390 px wide: the director views this copy to judge legibility there (11-26 daily run).
+export const PHONE_WIDTH = 390;
+const phoneSize = (width, height) => [PHONE_WIDTH, Math.max(1, Math.round(height * PHONE_WIDTH / width))];
 
 function safeMessage(message, ws) {
   let text = message.slice(0, 16_384);
@@ -65,16 +66,19 @@ function safeMessage(message, ws) {
   return text.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim().slice(0, 480);
 }
 
-function freshSnapshot(ws) {
-  const checked = createWorkspace(ws.root, ws.workFolder, ws.workPath);
-  if (!isBoundWorkspace(ws, checked)) throw moved();
-  return checked;
-}
-
 // timeoutMs overrides the budget of pages without window blocks (tests); production uses renderBudget.
-export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeoutMs } = {}) {
+// dataDir: the plugin data folder (paths.bundleDataDir); without it every call fails with storage_unavailable.
+export function createJobs({ dataDir, now = Date.now, workerTtlMs = WORKER_TTL_MS, timeoutMs } = {}) {
   const users = new Map();
-  let closed = false;
+  let closed = false, outdatedAt = -Infinity;
+
+  function freshSnapshot(ws) {
+    const checked = createDataWorkspace(dataDir);
+    if (!isBoundWorkspace(ws, checked)) throw moved();
+    return checked;
+  }
+  // A desktop of the previous layout polled within the last minute: say so instead of "not connected".
+  const missing = () => now() - outdatedAt < 60_000 ? outdated() : noWorkspace();
 
   function requireLive() {
     if (closed) throw offline();
@@ -128,10 +132,10 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
 
   function active(user) {
     const state = getState(user);
-    if (!state) throw noWorkspace();
+    if (!state) throw missing();
     const { workers, conflicted } = sweep(state);
     if (conflicted) throw conflict();
-    if (!workers.length) throw noWorkspace();
+    if (!workers.length) throw missing();
     // Prefer the most recent poll of the one eligible workspace, not the session cwd.
     const worker = workers.reduce((a, b) => b.expiresAt >= a.expiresAt ? b : a);
     return { state, workers, ws: freshSnapshot(worker.ws) };
@@ -143,12 +147,14 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     if (conflicted) throw conflict();
     return {
       workspaceActive: workers.length > 0,
+      ...(!workers.length && now() - outdatedAt < 60_000 ? { desktopOutdated: true, note: outdated().message } : {}),
       components: COMPONENTS.map((item) => ({ ...item, available: workers.some((worker) => worker.have.has(item.id)) })),
     };
   }
 
   function poll(user, body) {
-    objectArgs(body, ['root', 'workFolder', 'workPath', 'workerId', 'components', 'hold']);
+    if (body && typeof body === 'object' && 'workFolder' in body) { outdatedAt = now(); throw outdated(); }
+    objectArgs(body, ['dataPath', 'workerId', 'components', 'hold']);
     if (body.hold !== undefined && body.hold !== true) fail('invalid_arguments', 'hold must be true when present.');
     const id = workerId(body.workerId);
     if (!Array.isArray(body.components) || body.components.length > 64 || body.components.some((id) => !isId(id))) {
@@ -157,10 +163,14 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const old = getState(user);
     if (old?.released.has(id)) throw workerGone();
     let ws;
-    try { ws = createWorkspace(body.root, body.workFolder, body.workPath); } catch (error) {
+    try {
+      ws = createDataWorkspace(dataDir);
+      if (!sameDataFolder(ws, body.dataPath)) fail('data_folder_mismatch', 'The desktop reported a different Showcase data folder from the engine\'s. Showcase works only with the desktop on the computer that runs the engine.', 409);
+    } catch (error) {
       if (old?.workers.delete(id)) sweep(old);
       throw error;
     }
+    outdatedAt = -Infinity; // a desktop of the current layout is here: the old one's hint no longer applies
     const state = old ?? getState(user, true);
     if (!state.workers.has(id) && state.workers.size >= MAX_WORKERS) fail('worker_limit', 'Too many windows are polling this Showcase engine.', 429);
     const have = new Set(body.components.filter((id) => catalog.get(id)?.export !== 'unavailable' && catalog.has(id)));
@@ -179,7 +189,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
       job.owner = id;
       job.lease = token();
       job.claimedWorkspace = ws;
-      return { job: { id: job.id, lease: job.lease, kind: job.kind, ...(job.trial ? { trial: job.trial, previewSize: [job.width, job.height] } : { deck: job.deck, pageId: job.pageId }), ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
+      return { job: { id: job.id, lease: job.lease, kind: job.kind, ...(job.trial ? { trial: job.trial, previewSize: [job.width, job.height] } : { deck: job.deck, pageId: job.pageId }), ...(job.phone ? { phone: { size: job.phone, output: job.phoneOutput } } : {}), ...job.overrides, output: job.output, deadlineAt: job.deadlineAt } };
     }
     return { job: null };
   }
@@ -230,8 +240,9 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     const hasWindows = isShot(page) || page.blocks.some(block => block.kind === 'window');
     const budget = hasWindows ? renderBudget(page) : timeoutMs ?? renderBudget(page);
     const overrides = { ...(theme === undefined ? {} : { theme }), ...(locale === undefined ? {} : { locale }) };
-    return queue(state, { id: jobId, kind, ws, folder: 'exports', filename, output: `${ws.workFolder}/exports/${filename}`,
-      deck, pageId, overrides, required, width: 2 * width, height: 2 * height, hasWindows }, budget, signal);
+    const phone = kind === 'png' ? { phone: phoneSize(2 * width, 2 * height), phoneOutput: `cache/phone/${jobId}.png` } : {};
+    return queue(state, { id: jobId, kind, ws, folder: 'exports', filename, output: `exports/${filename}`,
+      deck, pageId, overrides, required, width: 2 * width, height: 2 * height, hasWindows, ...phone }, budget, signal);
   }
 
   // Try steps in a throwaway stage: nothing is saved but one screenshot of where the steps ended.
@@ -245,19 +256,19 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     if (state.jobs.size >= MAX_JOBS) fail('render_queue_full', 'The Showcase render queue is full. Retry after the current exports finish.', 429);
     const jobId = token();
     const filename = `${jobId}.png`;
-    ensureUnusedOutput(ws, filename, '.try');
+    ensureUnusedOutput(ws, filename, 'cache/try');
     const [width, height] = tryShotSize(page.window);
     // A desktop copy from before the preview size still sends its 2x capture; accept that too (mixed versions, 11-26).
     const legacySize = (page.window ?? SHOT_WINDOW).map((n) => 2 * n);
     const budget = Math.min(300_000, 60_000 + 4_000 * (setup.length + steps.length) + shotLength(page));
-    return queue(state, { id: jobId, kind: 'try', ws, folder: '.try', filename, output: `${ws.workFolder}/.try/${filename}`,
+    return queue(state, { id: jobId, kind: 'try', ws, folder: 'cache/try', filename, output: `cache/try/${filename}`,
       trial: page, overrides: {}, required: [], width, height, legacySize, hasWindows: true }, budget, signal);
   }
 
   function verifyTryPng(ws, job) {
-    try { return verifyPng(ws, job.filename, job.width, job.height, '.try'); } catch (err) {
+    try { return verifyPng(ws, job.filename, job.width, job.height, 'cache/try'); } catch (err) {
       if (err?.code !== 'png_dimensions' || !job.legacySize) throw err;
-      return verifyPng(ws, job.filename, job.legacySize[0], job.legacySize[1], '.try');
+      return verifyPng(ws, job.filename, job.legacySize[0], job.legacySize[1], 'cache/try');
     }
   }
 
@@ -275,7 +286,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
   }
 
   function finish(user, body) {
-    objectArgs(body, ['workerId', 'id', 'lease', 'root', 'workFolder', 'ok', 'warnings', 'error', 'code', 'blockId', 'durationMs', 'report']);
+    objectArgs(body, ['workerId', 'id', 'lease', 'ok', 'warnings', 'error', 'code', 'blockId', 'durationMs', 'report']);
     const worker = workerId(body.workerId);
     if (typeof body.id !== 'string' || !tokenRE.test(body.id) || typeof body.lease !== 'string' || !tokenRE.test(body.lease) || typeof body.ok !== 'boolean' ||
         (body.warnings !== undefined && (!Array.isArray(body.warnings) || body.warnings.length > 16 || body.warnings.some((w) => typeof w !== 'string' || w.length > 16_384))) ||
@@ -287,7 +298,7 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
     if (!state) throw revoked();
     if (sweep(state).conflicted) throw conflict();
     const job = state.jobs.get(body.id);
-    if (!job || job.owner !== worker || job.lease !== body.lease || body.root !== job.claimedWorkspace.root || body.workFolder !== job.claimedWorkspace.workFolder) throw revoked();
+    if (!job || job.owner !== worker || job.lease !== body.lease) throw revoked();
     try {
       const ws = freshSnapshot(job.claimedWorkspace);
       const warnings = (body.warnings ?? []).map((warning) => safeMessage(warning, ws)).filter(Boolean);
@@ -317,12 +328,15 @@ export function createJobs({ now = Date.now, workerTtlMs = WORKER_TTL_MS, timeou
         if (body.durationMs === undefined) fail('invalid_finish', 'A video receipt needs its duration.');
         const video = verifyVideo(ws, job.filename);
         if (job.deadlineAt <= now()) throw expired();
-        settle(state, job, null, { ok: true, path: job.output, file: outputFile(ws, job.output), width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings, workspaceKey: workspaceKey(ws) });
+        settle(state, job, null, { ok: true, store: 'plugin', path: job.output, file: outputFile(ws, job.output), width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings });
         return { ok: true };
       }
       const png = verifyPng(ws, job.filename, job.width, job.height);
       if (job.deadlineAt <= now()) throw expired();
-      settle(state, job, null, { ok: true, path: job.output, file: outputFile(ws, job.output), ...png, warnings, workspaceKey: workspaceKey(ws) });
+      // The phone copy is a convenience: a desktop that did not write it (or wrote a bad one) still delivers the image.
+      let phoneFile;
+      try { verifyPng(ws, `${job.id}.png`, job.phone[0], job.phone[1], 'cache/phone'); phoneFile = outputFile(ws, job.phoneOutput); } catch { /* none */ }
+      settle(state, job, null, { ok: true, store: 'plugin', path: job.output, file: outputFile(ws, job.output), ...(phoneFile ? { phoneFile } : {}), ...png, warnings });
       return { ok: true };
     } catch (error) {
       settle(state, job, error);

@@ -113,19 +113,120 @@ test('an open resolving after abort is closed and does not start replay', async 
   assert.deepEqual(calls, ['close']);
 });
 
-test('the disk cache stays in the active work folder and rejects stale workspace access', async () => {
-  let root = 'test-vault';
-  const paths = [];
-  const ctx = { app: { vaultRoot: () => root, workFolder: () => 'Plugins/showcase',
-    readBytes: async path => { paths.push(path); return null; }, writeBytes: async path => { paths.push(path); } } };
-  const cache = windowCache(ctx, { root, workFolder: 'Plugins/showcase', workPath: null });
+// An in-memory ctx.storage with the host's contract: missing → null / [], write replaces, list = direct children.
+function memoryStorage() {
+  const files = new Map(), writes = [];
+  let clock = 1;
+  const kids = (folder) => {
+    const prefix = folder ? `${folder}/` : '', seen = new Map();
+    for (const [p, v] of files) if (p.startsWith(prefix)) {
+      const [name, ...rest] = p.slice(prefix.length).split('/');
+      seen.set(name, rest.length ? { name, path: prefix + name, kind: 'folder', size: 0, mtime: 0 } : { name, path: p, kind: 'file', size: v.bytes.byteLength, mtime: v.mtime });
+    }
+    return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+  };
+  const bytes = (data) => typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+  return { files, writes,
+    async readText(p) { const f = files.get(p); return f ? new TextDecoder().decode(f.bytes) : null; },
+    async readBytes(p) { return files.get(p)?.bytes ?? null; },
+    async write(p, data) { writes.push(p); files.set(p, { bytes: bytes(data), mtime: clock++ }); },
+    async list(folder = '') { return kids(folder); },
+    async stat(p) { const f = files.get(p); return f ? { kind: 'file', size: f.bytes.byteLength, mtime: f.mtime } : null; },
+    async move(from, to) { if (files.has(to)) throw new Error('target exists'); files.set(to, files.get(from)); files.delete(from); },
+    async remove(p) { files.delete(p); },
+  };
+}
+
+test('the window cache lives under cache/ in the plugin data folder', async () => {
+  const storage = memoryStorage();
+  const cache = windowCache(storage);
   const key = await windowKey(block, 'light', 'en');
   assert.equal(await cache.read(key), null);
   await cache.write(key, minimalPng(2304, 1536));
-  assert.deepEqual(paths, Array(2).fill(`Plugins/showcase/.window-cache/${key}.png`));
-  root = 'other';
-  await assert.rejects(cache.write(key, new Uint8Array()), /workspace changed/iu);
-  assert.equal(paths.length, 2);
+  assert.deepEqual(storage.writes, [`cache/window/${key}.png`]);
+  assert.equal((await cache.read(key)).byteLength, 33);
+  await assert.rejects(cache.read('../escape'), /cache key/u);
+  const aborted = AbortSignal.abort();
+  await assert.rejects(windowCache(storage, aborted).read(key));
+});
+
+test('decks: listing, the change signature, create-only import and output paths stay in the data folder', async () => {
+  const { deckSignature, exportPath, importDeck, isOutput, listDecks, loadDeck, phonePath, tryPath, writePng, writeVideo } = await import('../src/ui/workspace.mjs');
+  const storage = memoryStorage();
+  assert.deepEqual(await listDecks(storage), { decks: [], signature: '' });
+  const deck = validate({ ...block });
+  const file = (value) => ({ size: JSON.stringify(value).length, text: async () => JSON.stringify(value) });
+  await importDeck(storage, file(deck));
+  await assert.rejects(importDeck(storage, file(deck)), /already exists/u, 'import never replaces a deck');
+  // A deck saved between the check and the publish is not replaced either: the move refuses, the temporary file goes.
+  const racing = memoryStorage(), stat = racing.stat;
+  racing.stat = async (p) => { const r = await stat(p); if (p === 'decks/example.showcase.json') await racing.write(p, '{"engine":"saved"}'); return r; };
+  await assert.rejects(importDeck(racing, file(deck)), /already exists/u);
+  assert.equal(await racing.readText('decks/example.showcase.json'), '{"engine":"saved"}');
+  assert.deepEqual([...racing.files.keys()], ['decks/example.showcase.json']);
+  await storage.write('decks/broken.showcase.json', '{');
+  await storage.write('decks/notes.md', '# not a deck');
+  const listed = await listDecks(storage);
+  assert.deepEqual(listed.decks, [{ id: 'broken', invalid: true }, { id: 'example', title: 'Example', pageCount: 1 }]);
+  assert.equal(listed.signature, deckSignature(await storage.list('decks')));
+  await storage.write('decks/example.showcase.json', JSON.stringify(deck));
+  assert.notEqual(deckSignature(await storage.list('decks')), listed.signature, 'a rewrite changes the signature');
+  assert.equal((await loadDeck(storage, 'example')).id, 'example');
+  assert.equal(await loadDeck(storage, '../x'), null);
+  const id = 'a'.repeat(32);
+  assert.equal(exportPath('example', 'p', id), `exports/example-p-${id}.png`);
+  assert.equal(tryPath(id), `cache/try/${id}.png`);
+  assert.equal(phonePath(id), `cache/phone/${id}.png`);
+  assert.equal(isOutput(`exports/example-p-${id}.png`), true);
+  assert.equal(isOutput(`Plugins/showcase/exports/example-p-${id}.png`), false);
+  const png = { bytes: minimalPng(390, 520), width: 390, height: 520 };
+  await writePng(storage, phonePath(id), png, { folder: 'cache/phone' });
+  await assert.rejects(writePng(storage, phonePath(id), png, { folder: 'cache/phone' }), /already in use/u);
+  await assert.rejects(writePng(storage, `cache/phone/${id}.png`, png), /unavailable/u, 'the folder must match the path');
+  await assert.rejects(writePng(storage, exportPath('example', 'p', id), { ...png, width: 391 }), /PNG size/u);
+  await assert.rejects(writeVideo(storage, exportPath('example', 'p', id, 'mp4'), new Uint8Array(10)), /Empty/u);
+});
+
+test('save to vault copies one export into the work folder once and refuses without a vault', async () => {
+  const { saveToVault } = await import('../src/ui/workspace.mjs');
+  const storage = memoryStorage();
+  const id = 'b'.repeat(32), path = `exports/example-p-${id}.png`;
+  await storage.write(path, minimalPng(2160, 2880));
+  const vault = new Map();
+  let root = '/vault';
+  const ctx = { app: { vaultRoot: () => root, workFolder: () => 'Plugins/showcase',
+    stat: async p => vault.has(p) ? { kind: 'file', size: vault.get(p).byteLength } : null,
+    readBytes: async p => vault.get(p) ?? null,
+    writeBytes: async (p, bytes) => { vault.set(p, bytes); } } };
+  assert.equal(await saveToVault(ctx, storage, path), `Plugins/showcase/example-p-${id}.png`);
+  assert.equal(await saveToVault(ctx, storage, path), `Plugins/showcase/example-p-${id}.png`, 'saving again finds the copy');
+  assert.equal(vault.size, 1);
+  const sameSize = new Uint8Array(minimalPng(2160, 2880)); sameSize[30] ^= 1;
+  vault.set(`Plugins/showcase/example-p-${id}.png`, sameSize);
+  await assert.rejects(saveToVault(ctx, storage, path), /Another file/u, 'a different file of the same size is not the copy');
+  vault.set(`Plugins/showcase/example-p-${id}.png`, new Uint8Array(3));
+  await assert.rejects(saveToVault(ctx, storage, path), /Another file/u);
+  // A vault switch while the export is read stops the copy.
+  vault.clear();
+  const read = storage.readBytes;
+  storage.readBytes = async (p) => { const b = await read(p); root = '/other-vault'; return b; };
+  await assert.rejects(saveToVault(ctx, storage, path), /vault changed/u);
+  assert.equal(vault.size, 0);
+  storage.readBytes = read; root = '/vault';
+  await assert.rejects(saveToVault(ctx, storage, `cache/try/${id}.png`), /vault/u, 'only exports');
+  root = null;
+  await assert.rejects(saveToVault(ctx, storage, path), /No local vault/u);
+});
+
+test('old decks in the vault are copied once from the work folder, never moved', async () => {
+  const { importFromVault, IMPORT_ID } = await import('../src/ui/workspace.mjs');
+  const calls = [];
+  const storage = { importFromVault: async (opts) => { calls.push(opts); return { status: 'complete', copied: 2, skipped: [] }; } };
+  const ctx = { app: { workFolder: () => 'Plugins/showcase' } };
+  assert.equal((await importFromVault(ctx, storage)).copied, 2);
+  assert.deepEqual(calls, [{ id: IMPORT_ID, from: 'Plugins/showcase/decks', to: 'decks' }]);
+  assert.equal((await importFromVault({ app: { workFolder: () => '../x' } }, storage)).status, 'missing');
+  assert.equal(calls.length, 1);
 });
 
 test('bundled fixture supplies invented classic calendar rows and scripted chat', async () => {
@@ -223,16 +324,21 @@ test('try steps shrink the capture only when the engine reserved a preview size'
   assert.deepEqual([fresh.image.width, fresh.image.height], [800, 500]);
 });
 
-test('a result card still decodes with the longest escaped absolute path', async () => {
+test('result cards decode plugin-data results and, from older chats, vault results', async () => {
   const { armor } = await import('../tangu-plugins/showcase-engine/src/index.mjs');
   const { decodeResult, decodeVideoResult } = await import('../src/ui/workspace.mjs');
-  // Worst case: a 4096-character vault root and a 1024-character work folder made of backticks, which the engine
-  // escapes as ` (six characters each), in both `path` and `file`.
-  const folder = '`'.repeat(1024), root = `/${'`'.repeat(4095)}`;
-  const path = `${folder}/exports/deck-page-${'a'.repeat(32)}.png`;
-  const png = { ok: true, path, file: `${root}/${path}`, width: 3840, height: 2160, bytes: 4096, warnings: [], workspaceKey: 'a'.repeat(24) };
+  // Worst case for the size limit: a 4096-character absolute folder made of backticks, which the engine escapes as
+  // ` (six characters each) in `file` and `phoneFile`.
+  const root = `/${'`'.repeat(4095)}`, id = 'a'.repeat(32);
+  const path = `exports/deck-page-${id}.png`;
+  const png = { ok: true, store: 'plugin', path, file: `${root}/${path}`, phoneFile: `${root}/cache/phone/${id}.png`, width: 3840, height: 2160, bytes: 4096, warnings: [] };
   assert.ok(armor(png).length > 32_768);
   assert.equal(decodeResult(armor(png))?.file, png.file);
+  assert.equal(decodeResult(armor({ ...png, path: `Plugins/showcase/${path}` })), null, 'a plugin result path is relative to the data folder');
   const mp4 = { ...png, path: path.replace(/png$/u, 'mp4'), file: `${root}/${path.replace(/png$/u, 'mp4')}`, width: 2880, height: 1800, durationMs: 9000, format: 'mp4' };
   assert.equal(decodeVideoResult(armor(mp4))?.file, mp4.file);
+  // Before 2026-11-27 results were in the vault work folder, keyed to the workspace they were written to.
+  const legacy = { ok: true, path: `Plugins/showcase/${path}`, file: `/vault/Plugins/showcase/${path}`, width: 3840, height: 2160, bytes: 4096, warnings: [], workspaceKey: 'b'.repeat(24) };
+  assert.equal(decodeResult(armor(legacy))?.path, legacy.path);
+  assert.equal(decodeResult(armor({ ...legacy, workspaceKey: undefined })), null);
 });

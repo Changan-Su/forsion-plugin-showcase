@@ -326,13 +326,18 @@ async function main(opts, live) {
       return;
     }
 
-    const poll = { root: vault, workFolder, workPath, workerId: 'isolated-harness', components: ['markdown-editor'] };
+    // 2026-11-27: decks and exports live in the plugin data folder (the bundle engine's paths.bundleDataDir, the same
+    // folder as the desktop's ctx.storage); the desktop reports it, and the engine refuses any other folder.
+    const dataDir = path.join(tangu, 'plugin-data', bundleId);
+    const poll = { dataPath: dataDir, workerId: 'isolated-harness', components: ['markdown-editor'] };
     await api(`${route}/poll`, { body: poll, bearer: '', status: 401 });
     await api(`${route}/poll`, { body: poll, headers: { 'x-forsion-remote': '1' }, status: 403 });
     await api(`/extensions/wrong-install-folder/${engineId}/poll`, { body: poll, status: 404 });
-    await api(`${route}/poll`, { body: { ...poll, workFolder: '../outside' }, status: 400 });
+    assert.equal((await api(`${route}/poll`, { body: { ...poll, dataPath: workPath }, status: 409 })).code, 'data_folder_mismatch');
+    assert.equal((await api(`${route}/poll`, { body: { ...poll, dataPath: `${dataDir}/../showcase` }, status: 409 })).code, 'data_folder_mismatch');
+    assert.equal((await api(`${route}/poll`, { body: { root: vault, workFolder, workPath, workerId: 'old-layout', components: [] }, status: 503 })).code, 'desktop_outdated');
     assert.deepEqual(await api(`${route}/poll`, { body: poll }), { job: null });
-    check('scoped poll: auth required, remote rejected, wrong bundle 404, traversal rejected, valid idle poll returns no job');
+    check('scoped poll: auth required, remote rejected, wrong bundle 404, another folder refused, old layout told apart, idle poll returns no job');
 
     const comp = (await call('showcase_components', {})).value;
     assert(comp.ok && comp.workspaceActive && comp.components.some((c) => c.id === 'markdown-editor' && c.available));
@@ -348,7 +353,9 @@ async function main(opts, live) {
     assert.equal(stale.ok, false, 'stale revision must not overwrite');
     const unchanged = (await call('showcase_read_deck', { id: deck.id })).value;
     assert.equal(unchanged.revision, saved.revision);
-    check('real director runs: components, use_skill, save/list/read, stale revision does not overwrite');
+    assert.equal(saved.path, `decks/${deck.id}.showcase.json`);
+    assert((await fs.stat(path.join(dataDir, saved.path))).isFile(), 'the deck is in the plugin data folder');
+    check('real director runs: components, use_skill, save/list/read, stale revision does not overwrite, deck in the plugin data folder');
 
     const render = call('showcase_render_png', { id: deck.id, pageId: deck.pages[0].id, theme: 'light', locale: 'en' });
     // Always observe the in-flight promise, even if a route assertion below fails first.
@@ -360,10 +367,11 @@ async function main(opts, live) {
     }
     assert(job?.lease && job.pageId === deck.pages[0].id, 'render task never reached the local queue');
     assert.deepEqual(await api(`${route}/poll`, { body: { ...poll, workerId: 'other-test-worker' } }), { job: null });
-    assert(job.output.startsWith(`${workFolder}/exports/`));
-    const output = path.resolve(vault, job.output);
-    assert(within(path.join(workPath, 'exports'), output), 'job output escaped temporary exports directory');
-    const receipt = { workerId: poll.workerId, id: job.id, lease: job.lease, root: vault, workFolder, ok: true, warnings: [] };
+    assert(job.output.startsWith('exports/'));
+    const output = path.resolve(dataDir, job.output);
+    assert(within(path.join(dataDir, 'exports'), output), 'job output escaped the exports folder');
+    assert.deepEqual(job.phone, { size: [390, 520], output: `cache/phone/${job.id}.png` });
+    const receipt = { workerId: poll.workerId, id: job.id, lease: job.lease, ok: true, warnings: [] };
     const invalidLease = `${job.lease[0] === 'a' ? 'b' : 'a'}${job.lease.slice(1)}`;
     const rejected = await api(`${route}/finish`, { body: { ...receipt, lease: invalidLease }, status: 410 });
     assert.equal(rejected.code, 'invalid_lease');
@@ -372,8 +380,9 @@ async function main(opts, live) {
     await fs.writeFile(output, png, { flag: 'wx' });
     assert.deepEqual(await api(`${route}/finish`, { body: receipt }), { ok: true });
     const final = (await render).value;
-    assert(final.ok && final.path === job.output && final.width === 2160 && final.height === 2880 && final.bytes === png.length, `render result: ${q(final)}`);
-    check('real render tool + scoped queue: single claim, wrong lease rejected, verified 2× PNG receipt (fixture worker, not desktop)');
+    assert(final.ok && final.store === 'plugin' && final.path === job.output && final.file === output && final.width === 2160 && final.height === 2880 && final.bytes === png.length, `render result: ${q(final)}`);
+    assert.deepEqual(await fs.readdir(workPath), [], 'nothing was written into the vault');
+    check('real render tool + scoped queue: single claim, wrong lease rejected, verified 2× PNG receipt in the plugin data folder, vault untouched (fixture worker, not desktop)');
 
     await api(`${route}/release`, { body: { workerId: poll.workerId }, headers: { 'x-forsion-remote': '1' }, status: 403 });
     for (const workerId of [poll.workerId, 'other-test-worker']) {

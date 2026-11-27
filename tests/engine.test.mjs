@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +10,6 @@ import { createPlugin } from '../tangu-plugins/showcase-engine/src/index.mjs';
 const FORMAT = '3:4';
 const FIXTURE_ID = 'example';
 const PAGE = 'intro';
-const WORK = 'Plugins/Showcase 演示';
 const CONTEXT = { execMode: 'host', userId: 'local-test', client: 'desktop/2.14.3', runOrigin: 'local', cwd: '/not-the-vault' };
 const invokeRender = { id: FIXTURE_ID, pageId: PAGE };
 const part = (f) => JSON.parse(f.match(/```json\n([^\n]*)\n```$/u)?.[1]);
@@ -24,15 +22,16 @@ function deck({ title = 'Demo', format = FORMAT, component, id = FIXTURE_ID } = 
   return validateDeck({ version: 1, id, title: { en: title, zh: '示例' }, data, pages: [{ id: PAGE, format, theme: 'light', locale: 'en', blocks }] });
 }
 
+// The engine half's plugin data folder: paths.bundleDataDir, the same folder as the desktop's ctx.storage (2026-11-27).
 function harness(t, options, host = { toolCapabilities: { approvalEdit: true } }) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'showcase-engine-test-')));
-  const vault = fs.mkdirSync(path.join(tmp, 'vault'), { recursive: true });
-  assert.ok(vault);
+  const dataDir = path.join(tmp, 'tangu', 'plugin-data', 'showcase');
   const plugin = createPlugin(options);
   const routes = new Map();
   let meta;
   let enabled = true;
   plugin.activate({
+    paths: { pluginDir: path.join(tmp, 'bundle'), dataDir: path.join(tmp, 'tangu', 'plugin-data', 'showcase-engine'), bundleDataDir: dataDir },
     ...host,
     sdk: { pluginStore: { isPluginEnabledSync: (id) => enabled && id === 'showcase-engine' } },
     registerPlugin(value) { meta = value; },
@@ -46,11 +45,11 @@ function harness(t, options, host = { toolCapabilities: { approvalEdit: true } }
     routes.get(route)({ body, user: { userId: CONTEXT.userId }, is: (value) => value === 'application/json', ...options }, response);
     return { status, payload };
   }
-  const root = path.join(tmp, 'vault');
-  const registration = { root, workFolder: WORK, workPath: path.join(root, WORK), workerId: 'worker-1', components: [] };
+  const root = dataDir;
+  const registration = { dataPath: dataDir, workerId: 'worker-1', components: [] };
   function poll(changes = {}, req) { return post('/poll', { ...registration, ...changes }, req); }
   function finish(job, changes = {}, req) {
-    return post('/finish', { workerId: registration.workerId, id: job.id, lease: job.lease, root, workFolder: WORK, ok: true, ...changes }, req);
+    return post('/finish', { workerId: registration.workerId, id: job.id, lease: job.lease, ok: true, ...changes }, req);
   }
   const tool = (name) => meta.toolProvider.tools().find((tool) => tool.name === `showcase_${name}`);
   const raw = (name, args = {}, context = {}) => tool(name).execute(args, { ...CONTEXT, ...context });
@@ -135,7 +134,8 @@ test('presence, deck revision CAS, armor and filtered listing', async (t) => {
 
   const initial = deck({ title: '<data> ``` fake fence' });
   const first = await h.save(initial);
-  assert.equal(first.path, `${WORK}/decks/${deckFilename(FIXTURE_ID)}`);
+  assert.equal(first.path, `decks/${deckFilename(FIXTURE_ID)}`);
+  assert.ok(fs.statSync(path.join(h.root, first.path)).isFile(), 'decks live in the plugin data folder');
   assert.match(first.revision, /^[0-9a-f]{64}$/u);
   assert.equal((await h.run('read_deck', { id: FIXTURE_ID })).revision, first.revision);
   assert.equal((await h.save(initial)).code, 'revision_conflict');
@@ -149,7 +149,7 @@ test('presence, deck revision CAS, armor and filtered listing', async (t) => {
   const onDisk = await h.run('read_deck', { id: FIXTURE_ID });
   assert.equal(onDisk.revision, updates.find((result) => result.ok).revision);
 
-  const directory = path.join(h.root, WORK, 'decks');
+  const directory = path.join(h.root, 'decks');
   fs.writeFileSync(path.join(directory, deckFilename('broken')), '{');
   fs.writeFileSync(path.join(directory, deckFilename('wrong-id')), JSON.stringify(initial));
   fs.writeFileSync(path.join(directory, 'personal-note.md'), 'not a Showcase deck');
@@ -159,27 +159,26 @@ test('presence, deck revision CAS, armor and filtered listing', async (t) => {
   assert.equal(fs.readdirSync(directory).some((name) => name.endsWith('.tmp')), false);
 });
 
-test('path traversal, arbitrary tool paths and symlink/hard-link deck entries are rejected', async (t) => {
+test('a desktop must report the engine\'s own data folder; tool paths and linked deck entries are rejected', async (t) => {
   const h = harness(t);
   const outside = path.join(h.tmp, 'other');
   fs.mkdirSync(outside);
-  assert.equal(h.poll({ workPath: outside }).payload.code, 'unsafe_path');
-  assert.equal(h.poll({ workFolder: 'Plugins/../other', workPath: outside }).payload.code, 'unsafe_path');
-  assert.equal(h.poll({ workFolder: '/other', workPath: outside }).payload.code, 'unsafe_path');
-  const linkRoot = path.join(h.tmp, 'root-link');
-  fs.symlinkSync(h.root, linkRoot, 'dir');
-  assert.equal(h.poll({ root: linkRoot, workPath: path.join(linkRoot, WORK) }).payload.code, 'unsafe_path');
-  fs.mkdirSync(path.join(h.root, 'Plugins'));
-  fs.symlinkSync(outside, h.registration.workPath, 'dir');
-  assert.equal(h.poll().payload.code, 'unsafe_path');
-  fs.unlinkSync(h.registration.workPath);
+  assert.equal(h.poll({ dataPath: outside }).payload.code, 'data_folder_mismatch');
+  assert.equal(h.poll({ dataPath: 'plugin-data/showcase' }).payload.code, 'data_folder_mismatch');
+  assert.equal(h.poll({ dataPath: `${h.root}/../showcase` }).payload.code, 'data_folder_mismatch');
+  assert.equal(h.poll({ dataPath: undefined }).payload.code, 'data_folder_mismatch');
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+  // The same folder through a link (~/.tangu points at ~/.forsion/tangu) is the same folder.
+  const link = path.join(h.tmp, 'tangu-link');
+  fs.symlinkSync(path.join(h.tmp, 'tangu'), link, 'dir');
+  assert.equal(h.poll({ dataPath: path.join(link, 'plugin-data', 'showcase') }).status, 200);
   await seed(h);
   assert.equal((await h.run('read_deck', { id: '../outside' })).code, 'invalid_id');
   assert.equal((await h.run('list_decks', { root: h.root })).code, 'invalid_arguments');
   assert.equal((await h.run('render_png', { ...invokeRender, output: '/outside.png' })).code, 'invalid_arguments');
   const otherDeck = path.join(outside, deckFilename('linked'));
   fs.writeFileSync(otherDeck, JSON.stringify(deck({ id: 'linked' })));
-  const linked = path.join(h.root, WORK, 'decks', deckFilename('linked'));
+  const linked = path.join(h.root, 'decks', deckFilename('linked'));
   fs.symlinkSync(otherDeck, linked, 'file');
   assert.equal((await h.run('read_deck', { id: 'linked' })).code, 'unsafe_path');
   assert.equal((await h.save(deck({ id: 'linked' }))).code, 'unsafe_path');
@@ -187,6 +186,46 @@ test('path traversal, arbitrary tool paths and symlink/hard-link deck entries ar
   fs.linkSync(otherDeck, linked);
   assert.equal((await h.run('read_deck', { id: 'linked' })).code, 'unsafe_path');
   assert.deepEqual(fs.readdirSync(outside), [deckFilename('linked')]);
+  // The plugin's own folder may not be a link (it could lead into another plugin's data).
+  const real = `${h.root}-real`;
+  fs.renameSync(h.root, real);
+  fs.symlinkSync(real, h.root, 'dir');
+  assert.equal(h.poll().payload.code, 'unsafe_path');
+  fs.unlinkSync(h.root);
+  fs.renameSync(real, h.root);
+  assert.equal(h.poll().status, 200);
+  // A registered desktop that later reports another folder is dropped.
+  assert.equal(h.poll({ dataPath: outside }).payload.code, 'data_folder_mismatch');
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+});
+
+test('a desktop of the vault layout is told apart from a missing one', async (t) => {
+  const h = harness(t);
+  const old = h.post('/poll', { root: h.tmp, workFolder: 'Plugins/showcase', workPath: path.join(h.tmp, 'Plugins/showcase'), workerId: 'old', components: [] });
+  assert.equal(old.payload.code, 'desktop_outdated');
+  const listed = await h.run('list_decks');
+  assert.equal(listed.code, 'desktop_outdated');
+  assert.match(listed.error, /reload the Forsion window/u);
+  assert.match(listed.error, /not something to debug/u);
+  const components = await h.run('components');
+  assert.equal(components.workspaceActive, false);
+  assert.equal(components.desktopOutdated, true);
+  assert.equal(h.poll().status, 200);
+  assert.deepEqual((await h.run('list_decks')).decks, []);
+  // Once a current desktop has polled, a later gap is "not connected" again, not "outdated".
+  h.post('/release', { workerId: h.registration.workerId });
+  assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
+});
+
+test('a deck sent as JSON text is saved like an object; other text is refused', async (t) => {
+  const h = harness(t);
+  assert.equal(h.poll().status, 200);
+  const text = await h.run('save_deck', { deck: JSON.stringify(deck({ id: 'as-text' })), expectedRevision: null });
+  assert.equal(text.ok, true);
+  assert.deepEqual((await h.run('read_deck', { id: 'as-text' })).deck, deck({ id: 'as-text' }));
+  assert.equal((await h.run('save_deck', { deck: '{"version":1', expectedRevision: null })).code, 'invalid_deck');
+  assert.equal((await h.run('save_deck', { deck: '"just text"', expectedRevision: null })).code, 'invalid_deck');
+  assert.equal((await h.run('save_deck', { deck: ' '.repeat(1024 * 1024 + 1), expectedRevision: null })).code, 'deck_too_large');
 });
 
 test('one worker claims a workspace job; finish binds owner, user, root, lease and path', async (t) => {
@@ -200,26 +239,28 @@ test('one worker claims a workspace job; finish binds owner, user, root, lease a
   assert.equal(job.locale, 'zh');
   assert.equal(job.deck.id, FIXTURE_ID);
   assert.equal(job.pageId, PAGE);
-  assert.equal(job.output.startsWith(`${WORK}/exports/`), true);
+  assert.equal(job.output.startsWith('exports/'), true);
+  // 3:4 is 2160 × 2880 at 2x; the phone copy is 390 px wide.
+  assert.deepEqual(job.phone, { size: [390, 520], output: `cache/phone/${job.id}.png` });
   assert.match(job.output.split('/').at(-1), /^example-intro-[a-f0-9]{32}\.png$/u);
   assert.ok(job.deadlineAt > Date.now());
   assert.equal(JSON.stringify(job).includes(h.root), false);
 
   assert.equal(h.finish(job, { workerId: 'worker-2' }).status, 410);
-  assert.equal(h.finish(job, { root: h.tmp }).status, 410);
+  assert.equal(h.finish(job, { root: h.tmp }).status, 400, 'a receipt carries no paths');
   assert.equal(h.finish(job, { lease: '0'.repeat(32) }).status, 410);
   assert.equal(h.finish(job, {}, { user: { userId: 'another-user' } }).status, 410);
   assert.equal(h.finish(job, { bytes: 'no PNG over the bridge' }).status, 400);
   const [width, height] = FORMATS[FORMAT].map((n) => n * 2);
   const bytes = png(width, height);
   h.writeOutput(job, bytes);
-  const warnings = [`Rendered under ${h.registration.workPath}`, 'Native appearance follows the host'];
+  const warnings = [`Rendered under ${h.root}`, 'Native appearance follows the host'];
   assert.deepEqual(h.finish(job, { warnings }), { status: 200, payload: { ok: true } });
-  // file is absolute, for view_image / display_file (a vault-relative path does not resolve there, 11-26).
+  // file is absolute, for view_image (a relative path resolves against the session folder, 11-26). No phone copy
+  // was written, so there is no phoneFile, and the image still counts.
   assert.deepEqual(await result, {
-    ok: true, path: job.output, file: path.join(h.root, ...job.output.split('/')), width, height, bytes: bytes.length,
+    ok: true, store: 'plugin', path: job.output, file: path.join(h.root, ...job.output.split('/')), width, height, bytes: bytes.length,
     warnings: ['Rendered under [workspace]', warnings[1]],
-    workspaceKey: createHash('sha256').update(JSON.stringify([h.root, WORK])).digest('hex').slice(0, 24),
   });
   assert.equal(h.finish(job).status, 410);
 });
@@ -279,47 +320,70 @@ test('unwritten, wrong-size, malformed, and non-regular PNG destinations fail', 
   assert.deepEqual(await result, { ok: false, code: 'render_failed', error: 'Block xyz failed for [workspace]' });
 });
 
-test('active conflicts do not silently choose a workspace and stale registrations cannot serve tools', async (t) => {
+test('a phone copy is reported only when the desktop wrote a valid one', async (t) => {
+  const h = harness(t);
+  await seed(h);
+  const [width, height] = FORMATS[FORMAT].map((n) => n * 2);
+  const write = (rel, bytes) => { const p = path.join(h.root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, bytes); };
+  const { job, result } = start(h);
+  h.writeOutput(job, png(width, height));
+  write(job.phone.output, png(...job.phone.size));
+  assert.equal(h.finish(job).status, 200);
+  const done = await result;
+  assert.equal(done.phoneFile, path.join(h.root, 'cache', 'phone', `${job.id}.png`));
+  const wrong = start(h);
+  h.writeOutput(wrong.job, png(width, height));
+  write(wrong.job.phone.output, png(400, 520));
+  assert.equal(h.finish(wrong.job).status, 200);
+  const delivered = await wrong.result;
+  assert.equal(delivered.ok, true);
+  assert.equal(delivered.phoneFile, undefined);
+  // 16:9 and 1:1 pages get their own phone heights.
+  for (const [format, size] of [['16:9', [390, 219]], ['1:1', [390, 390]]]) {
+    const before = await h.run('read_deck', { id: FIXTURE_ID });
+    await h.save(deck({ format }), before.revision);
+    const { job: other, result: pending } = start(h);
+    assert.deepEqual(other.phone.size, size);
+    h.writeOutput(other, png(...FORMATS[format].map((n) => n * 2)));
+    h.finish(other);
+    await pending;
+  }
+  // Videos and tries have no phone copy.
+  await h.save(shotDeck());
+  const video = h.run('render_video', { id: 'flow', pageId: 'todo' });
+  const videoJob = h.poll().payload.job;
+  assert.equal(videoJob.phone, undefined);
+  h.post('/release', { workerId: h.registration.workerId });
+  await video;
+});
+
+test('a refused desktop does not displace the registered one; stale registrations cannot serve tools', async (t) => {
   let now = 1000;
   const h = harness(t, { now: () => now, workerTtlMs: 20, timeoutMs: 200 });
   await seed(h);
-  const { job, result } = start(h);
-  const other = path.join(h.tmp, 'other-vault');
+  const other = path.join(h.tmp, 'other');
   fs.mkdirSync(other);
-  const second = { workerId: 'worker-2', root: other, workPath: path.join(other, WORK) };
-  now += 10;
-  assert.equal(h.poll(second).payload.code, 'workspace_conflict');
-  assert.equal((await h.run('list_decks')).code, 'workspace_conflict');
-  assert.equal((await h.run('components')).code, 'workspace_conflict');
-  assert.equal(h.finish(job).status, 409);
-  assert.equal((await result).code, 'workspace_conflict');
-  now += 11;
-  assert.equal((await h.run('list_decks')).decks.length, 0, 'only the second vault is active after the first heartbeat expires');
-  now += 20;
+  assert.equal(h.poll({ workerId: 'worker-2', dataPath: other }).payload.code, 'data_folder_mismatch');
+  assert.equal((await h.run('list_decks')).decks[0].id, FIXTURE_ID);
+  now += 21;
   assert.equal((await h.run('list_decks')).code, 'workspace_unavailable');
   assert.equal(h.poll().status, 200);
   assert.equal((await h.run('list_decks')).decks[0].id, FIXTURE_ID);
 });
 
-test('same worker switching work folder invalidates a claimed job', async (t) => {
-  const h = harness(t);
-  await seed(h);
-  const { job, result } = start(h);
-  const other = 'Plugins/Other';
-  assert.equal(h.poll({ workFolder: other, workPath: path.join(h.root, other) }).status, 200);
-  assert.equal((await result).code, 'workspace_changed');
-  assert.equal(h.finish(job).status, 410);
-  assert.deepEqual((await h.run('list_decks')).decks, []);
-});
-
-test('revisions cannot be replayed into a second work folder with identical bytes', async (t) => {
+test('a data folder replaced while a job is claimed invalidates the job and old revisions', async (t) => {
   const h = harness(t);
   await seed(h);
   const previous = await h.run('read_deck', { id: FIXTURE_ID });
-  const workFolder = 'Plugins/Showcase copy';
-  const workPath = path.join(h.root, workFolder);
-  fs.cpSync(path.join(h.root, WORK), workPath, { recursive: true });
-  assert.equal(h.poll({ workFolder, workPath }).status, 200);
+  const { job, result } = start(h);
+  fs.renameSync(h.root, `${h.root}-old`);
+  fs.cpSync(`${h.root}-old`, h.root, { recursive: true });
+  h.writeOutput(job, png(...FORMATS[FORMAT].map((n) => n * 2)));
+  assert.equal(h.finish(job).payload.code, 'workspace_changed');
+  assert.equal((await result).code, 'workspace_changed');
+  assert.equal((await h.run('list_decks')).code, 'workspace_changed');
+  assert.equal(h.poll().status, 200);
+  // Identical bytes in a new folder are a new revision: an edit based on the old folder conflicts.
   assert.notEqual((await h.run('read_deck', { id: FIXTURE_ID })).revision, previous.revision);
   assert.equal((await h.save(deck({ title: 'No overwrite' }), previous.revision)).code, 'revision_conflict');
 });
@@ -419,7 +483,7 @@ test('a shot page renders to a verified MP4 and not to a PNG', async (t) => {
   const result = h.run('render_video', { id: 'flow', pageId: 'todo' });
   const { payload } = h.poll();
   assert.equal(payload.job.kind, 'video');
-  assert.match(payload.job.output, /\/exports\/flow-todo-[a-f0-9]{32}\.mp4$/u);
+  assert.match(payload.job.output, /^exports\/flow-todo-[a-f0-9]{32}\.mp4$/u);
   assert.equal(h.finish(payload.job, { durationMs: 9000 }).status, 422, 'no file written yet');
   assert.equal((await result).code, 'video_missing');
   const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(200)]);

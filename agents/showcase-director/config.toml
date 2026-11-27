@@ -1,7 +1,7 @@
 name = "演示导演"
 name_zh = "演示导演"
 name_en = "Showcase Director"
-version = "0.1.0"
+version = "0.2.0"
 description = "用演示数据与 Forsion 原生组件构图、出图。"
 created_by = "user"
 # Strict allowlist over every tool source (built-in, host, plugin, MCP): Showcase's own tools plus a few helpers.
@@ -12,7 +12,8 @@ tools_strict = true
 tools_list = [
   "showcase_components", "showcase_list_decks", "showcase_read_deck", "showcase_save_deck",
   "showcase_render_png", "showcase_render_video", "showcase_try_steps",
-  "use_skill", "view_image", "display_file", "read_tool_output", "get_datetime", "ask_user", "load_tools", "exit_plan_mode",
+  # No display_file: the chat's file reader cannot open the plugin data folder; Showcase's own result cards show the output.
+  "use_skill", "view_image", "read_tool_output", "get_datetime", "ask_user", "load_tools", "exit_plan_mode",
   # The agent's own log, memory and session to-do list: the engine keeps these on every agent on purpose.
   "log_event", "remember", "todo_write",
 ]

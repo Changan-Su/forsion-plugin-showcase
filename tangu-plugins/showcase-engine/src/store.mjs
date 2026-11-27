@@ -20,7 +20,7 @@ const MAX_DECK_BYTES = 1024 * 1024;
 const MAX_LISTED = 256;
 const MAX_PNG_BYTES = 40 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 320 * 1024 * 1024;
-export const OUTPUT_FOLDERS = Object.freeze(['exports', '.try']);
+export const OUTPUT_FOLDERS = Object.freeze(['exports', 'cache/try', 'cache/phone']);
 const revisionFor = (ws, name, bytes) => {
   const { stat } = walk(ws);
   if (!stat) unsafePath();
@@ -42,25 +42,26 @@ function absolute(value) {
   return path.resolve(value);
 }
 
-// Only scoped desktop routes can construct this object; tools never deserialize a path.
-export function createWorkspace(root, workFolder, workPath) {
-  const reportedRoot = absolute(root);
-  if (typeof workFolder !== 'string' || workFolder.length > 1024) unsafePath();
-  const parts = workFolder.split('/');
-  if (parts.length > 32 || !parts.every(validPart)) unsafePath();
-  const reportedWorkPath = absolute(workPath);
-  if (path.relative(path.join(reportedRoot, ...parts), reportedWorkPath) !== '') unsafePath();
-  const rootStat = lstat(reportedRoot);
-  if (!rootStat?.isDirectory()) unsafePath(); // lstat: the vault root itself cannot be a symlink.
-  // Allow only the macOS system temp aliases above the vault (e.g. /var → /private/var).
-  // A user-created symlink in a root ancestor is otherwise refused as well.
-  const rootPath = fs.realpathSync.native(reportedRoot);
-  const macAlias = process.platform === 'darwin' && /^\/(?:var|tmp)(?:\/|$)/u.test(reportedRoot) && rootPath === `/private${reportedRoot}`;
-  if ((!macAlias && path.relative(reportedRoot, rootPath) !== '') || !sameEntry(rootStat, lstat(rootPath))) unsafePath();
-  const workspace = { root, reportedRoot, workFolder, workPath, rootPath, rootStat, parts };
-  const directory = walk(workspace);
-  workspace.workStat = directory.stat;
-  return workspace;
+// Showcase keeps its decks, exports and caches in its plugin data folder (2026-11-27), not in the vault: the engine
+// half's paths.bundleDataDir, which is the same folder as the desktop half's ctx.storage. It is the engine's own
+// folder, so it is created here. The engine home above it may be reached through a link (~/.tangu points at
+// ~/.forsion/tangu); the folder itself may not be one (it could lead into another plugin's data).
+export const STORAGE_MISSING = 'This Forsion version does not give Showcase a data folder. Tell the user that Showcase needs Forsion 2.14.3-beta.3 or newer, then end your turn.';
+export function createDataWorkspace(dataDir) {
+  if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) fail('storage_unavailable', STORAGE_MISSING, 503);
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const rootPath = path.join(fs.realpathSync.native(path.dirname(dataDir)), path.basename(dataDir));
+  const rootStat = lstat(rootPath);
+  if (!rootStat?.isDirectory()) unsafePath(); // lstat: a link is not a directory
+  return { root: rootPath, reportedRoot: rootPath, workFolder: '', workPath: rootPath, rootPath, rootStat, parts: [], workStat: rootStat };
+}
+
+// The desktop reports ctx.storage.hostPath(''): the same folder seen from its side. Anything else (another
+// computer, another account's home) is refused before the worker can take jobs.
+export function sameDataFolder(ws, reported) {
+  let real;
+  try { real = fs.realpathSync.native(absolute(reported)); } catch { return false; }
+  return sameEntry(lstat(real), ws.rootStat) && path.relative(real, ws.rootPath) === '';
 }
 
 export function sameWorkspace(a, b) {
@@ -95,7 +96,7 @@ function walk(ws, extra = [], create = false) {
 
 function target(ws, folder, name) {
   if (!validPart(name)) unsafePath();
-  const dir = walk(ws, [folder]);
+  const dir = walk(ws, folder.split('/'));
   const file = path.join(dir.path, name);
   return { file, stat: dir.stat ? lstat(file) : null };
 }
@@ -150,7 +151,7 @@ export function readDeck(ws, id) {
   }
   checkDeck(deck);
   if (deck.id !== id) fail('invalid_deck', 'The stored deck ID does not match its filename.');
-  return { deck, revision: revisionFor(ws, name, file.bytes), path: `${ws.workFolder}/decks/${name}` };
+  return { deck, revision: revisionFor(ws, name, file.bytes), path: `decks/${name}` };
 }
 
 const suffix = deckFilename('probe').slice('probe'.length);
@@ -180,6 +181,11 @@ export function listDecks(ws) {
 export function saveDeck(ws, deck, expectedRevision) {
   if (expectedRevision !== null && (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedRevision))) {
     fail('invalid_revision', 'Pass expectedRevision: null to create, or the 64-character revision from read_deck to update.');
+  }
+  // Some models send the deck as a JSON string (11-26 daily run: "deck: expected an object"). Take the object inside.
+  if (typeof deck === 'string') {
+    if (Buffer.byteLength(deck) > MAX_DECK_BYTES) fail('deck_too_large', 'The deck exceeds the 1 MiB storage limit.', 413);
+    try { deck = JSON.parse(deck); } catch { fail('invalid_deck', 'Pass deck as a JSON object, not as text.'); }
   }
   checkDeck(deck);
   const name = fileFor(deck.id);
@@ -214,7 +220,7 @@ export function saveDeck(ws, deck, expectedRevision) {
   } finally {
     if (ownTemp && sameEntry(dir.stat, walk(ws, ['decks']).stat)) fs.unlinkSync(temp);
   }
-  return { id: deck.id, revision: revisionFor(ws, name, bytes), path: `${ws.workFolder}/decks/${name}` };
+  return { id: deck.id, revision: revisionFor(ws, name, bytes), path: `decks/${name}` };
 }
 
 export function ensureUnusedOutput(ws, filename, folder = 'exports') {

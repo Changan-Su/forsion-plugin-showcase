@@ -4,7 +4,7 @@
 
 ## 演示稿 v1
 
-工作文件夹由 Forsion 配置。稿件存 `decks/<id>.showcase.json`，导出存 `exports/`。文件为 UTF-8 JSON，不含脚本、HTML、任意 CSS 或资源路径。参考 [`src/shared/deck.mjs`](src/shared/deck.mjs) 的完整校验，示例如下（不自动安装）：
+稿件、导出和缓存都存在插件数据文件夹（`ctx.storage`，桌面上是 `~/.forsion/tangu/plugin-data/showcase/`），不进智库：稿件存 `decks/<id>.showcase.json`，导出存 `exports/`，窗口截图、试走截图和手机宽度预览存 `cache/`（插件页的「清除缓存」会清掉）。要留下的图在对话结果卡上点「存到智库」，复制进智库的工作文件夹（缺省 `Plugins/showcase/`）。0.1 写进智库 `Plugins/showcase/decks/` 的旧稿件，每个库第一次打开时复制一次，原件留在智库里，可以自己删掉。文件为 UTF-8 JSON，不含脚本、HTML、任意 CSS 或资源路径。参考 [`src/shared/deck.mjs`](src/shared/deck.mjs) 的完整校验，示例如下（不自动安装）：
 
 ```json
 {
