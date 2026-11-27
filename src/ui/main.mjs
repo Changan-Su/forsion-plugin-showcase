@@ -228,21 +228,27 @@ function registerVideoCard(ctx, storage) {
       void (async () => {
         try {
           // A video can be hundreds of MB: stream it from the plugin data folder when the host can serve it.
-          let src = null;
+          let src = null, streamed = false;
           if (result?.store === 'plugin' && storage?.url) {
             const st = await storage.stat(result.path);
-            if (st?.kind === 'file' && st.size === result.bytes && !done) src = storage.url(result.path);
+            if (st?.kind === 'file' && st.size === result.bytes && !done) { src = storage.url(result.path); streamed = !!src; }
           }
-          if (!src) {
+          const fromBytes = async () => {
             const bytes = result && await resultBytes(ctx, storage, result, 'mp4', () => !done, legacy.ws);
-            if (!bytes) return unavailable();
-            src = url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
-          }
+            return bytes ? (url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }))) : null;
+          };
+          if (!src) src = await fromBytes();
+          if (!src) return unavailable();
           // Like the What's new clips: silent, looping, starts by itself.
           const video = node(f, 'video'); f.prepend(video);
           Object.assign(video, { muted: true, loop: true, autoplay: true, playsInline: true, src });
           video.setAttribute('aria-label', t(ctx, '导出的演示视频', 'Exported Showcase video'));
-          video.onerror = unavailable;
+          // A host address the page cannot play: fall back to the bytes once before giving up.
+          video.onerror = () => {
+            if (!streamed) return unavailable();
+            streamed = false;
+            void fromBytes().then(u => { if (u && !done) video.src = u; else unavailable(); }, unavailable);
+          };
           node(caption, 'span', undefined, `${result.width} × ${result.height} · ${(result.durationMs / 1000).toFixed(1)} s · MP4`);
           node(caption, 'code', undefined, where(ctx, result));
           if (result.store === 'plugin') saveButton(ctx, storage, caption, result.path, 'mp4');

@@ -239,7 +239,7 @@ async function main(opts, live) {
     await contain({ policy, env, run, root, allowed: fixturePort });
 
     const host = start(policy, process.execPath, [entry, '--host', '127.0.0.1', '--port', String(port), '--data-dir', path.join(tangu, 'state.db'), '--sandbox', 'none', '--cloud-url', local(fixturePort),
-      '--provider', 'test-showcase', '--provider-base-url', `${local(fixturePort)}/v1`, '--provider-models', 'showcase-fixture', '--model', modelId, '--tool-builtins', opts.preflight ? 'get_datetime' : ['use_skill', ...toolNames].join(',')], env, vault, { engine: true });
+      '--provider', 'test-showcase', '--provider-base-url', `${local(fixturePort)}/v1`, '--provider-models', 'showcase-fixture', '--model', modelId, '--tool-builtins', opts.preflight ? 'get_datetime' : ['use_skill', 'view_image', ...toolNames].join(',')], env, vault, { engine: true });
     async function api(pathname, { body, bearer = token, status = 200, headers = {} } = {}) {
       const response = await fetch(local(port) + pathname, {
         headers: { ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
@@ -382,7 +382,16 @@ async function main(opts, live) {
     const final = (await render).value;
     assert(final.ok && final.store === 'plugin' && final.path === job.output && final.file === output && final.width === 2160 && final.height === 2880 && final.bytes === png.length, `render result: ${q(final)}`);
     assert.deepEqual(await fs.readdir(workPath), [], 'nothing was written into the vault');
-    check('real render tool + scoped queue: single claim, wrong lease rejected, verified 2× PNG receipt in the plugin data folder, vault untouched (fixture worker, not desktop)');
+    // display_file cannot show the plugin data folder, so view_image is the director's only way to see a result
+    // (11-27): it must open the export and the phone copy there.
+    const phone = path.join(dataDir, 'cache', 'phone', `${job.id}.png`);
+    await fs.mkdir(path.dirname(phone), { recursive: true });
+    await fs.writeFile(phone, fixturePng(390, 520));
+    for (const file of [final.file, phone]) {
+      const seen = await call('view_image', { path: file });
+      assert(!/denied|not found|protected/iu.test(seen), `view_image on ${path.relative(dataDir, file)}: ${seen.slice(0, 300)}`);
+    }
+    check('real render tool + scoped queue: single claim, wrong lease rejected, verified 2× PNG receipt in the plugin data folder, vault untouched, view_image opens the export and phone copy (fixture worker, not desktop)');
 
     await api(`${route}/release`, { body: { workerId: poll.workerId }, headers: { 'x-forsion-remote': '1' }, status: 403 });
     for (const workerId of [poll.workerId, 'other-test-worker']) {
