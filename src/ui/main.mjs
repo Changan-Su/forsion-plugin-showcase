@@ -7,6 +7,7 @@ import {
 } from './workspace.mjs';
 import { createWindows, prepareWindows, presentPage, previewPng, recordShot, trySteps } from './window.mjs';
 import { heartbeat } from './heartbeat.mjs';
+import { createClock, pageClock } from './clock.mjs';
 import { insideStage, present, PRESENT_COMMAND } from './present.mjs';
 
 const title = { zh: '演示工作室', en: 'Showcase' };
@@ -49,7 +50,23 @@ const within = (promise, signal) => new Promise((resolve, reject) => {
 });
 // The preview size the engine reserved (try screenshot, phone copy); undefined from an older engine.
 const previewSize = (v) => Array.isArray(v) && v.length === 2 && v.every((n) => Number.isInteger(n) && n > 0 && n <= 4096) ? v : undefined;
-function pollEngine(ctx, windows, storage) {
+// Opt-in timing trace for the desktop worker (devtools: localStorage['showcase.trace'] = '1', then reload): each wait
+// on the clock (asked / took), job start and end and the page's visibility go to cache/trace.json in the plugin data
+// folder, written by the heartbeat and at the end of each job. The 11-28 locked-screen diagnosis was read from it.
+function workerTrace(storage, clock) {
+  let on = false;
+  try { on = globalThis.localStorage?.getItem('showcase.trace') === '1'; } catch { /* storage refused */ }
+  if (!on) return { add() {}, flush() {} };
+  const rows = [];
+  const add = (what, extra) => { rows.push([what, Math.round(performance.now()), document.visibilityState, extra ?? null]); if (rows.length > 2000) rows.splice(0, 500); };
+  const sleep = clock.sleep;
+  clock.sleep = (ms, signal) => { const t = performance.now(); return sleep(ms, signal).then(() => add('sleep', { ms, took: Math.round(performance.now() - t) })); };
+  return { add, flush: () => storage.write('cache/trace.json', JSON.stringify(rows)).catch(() => {}) };
+}
+
+// clock (clock.mjs) keeps the worker's timers running on time while the window is hidden.
+function pollEngine(ctx, windows, storage, clock = pageClock) {
+  const trace = workerTrace(storage, clock);
   let current;
   const request = (path, body, signal) => ctx.tangu.request('showcase-engine', path, { method: 'POST', body, signal });
   async function tick(worker) {
@@ -57,16 +74,17 @@ function pollEngine(ctx, windows, storage) {
     if (controller.signal.aborted) return;
     let interval = 1250;
     try {
-      const { job } = await request('/poll', { dataPath, workerId, components: availableComponents(ctx) }, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
+      const { job } = await request('/poll', { dataPath, workerId, components: availableComponents(ctx) }, AbortSignal.any([controller.signal, clock.timeout(4000)]));
       worker.idle = 0;
       if (!job || controller.signal.aborted) return;
       const r = { workerId, id: job.id, lease: job.lease };
       // The engine drops a worker that has not polled for 30 s, and a page drawn in the stage takes about a minute. Keep
       // polling while the job runs; hold: true makes the engine renew the worker without handing it another job.
-      const stopBeat = heartbeat(() => controller.signal.aborted ? undefined
-        : request('/poll', { dataPath, workerId, components: availableComponents(ctx), hold: true }, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)])));
+      trace.add('job:start', { kind: job.kind, left: job.deadlineAt - Date.now(), clock: clock.kind });
+      const stopBeat = heartbeat(() => { trace.flush(); return controller.signal.aborted ? undefined
+        : request('/poll', { dataPath, workerId, components: availableComponents(ctx), hold: true }, AbortSignal.any([controller.signal, clock.timeout(4000)])); }, undefined, clock);
       try {
-        const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
+        const signal = () => AbortSignal.any([controller.signal, clock.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
         const sane = Number.isFinite(job.deadlineAt) && job.deadlineAt > Date.now() &&
           [undefined, 'light', 'dark'].includes(job.theme) && [undefined, 'zh', 'en'].includes(job.locale);
         if (job.kind === 'try') {
@@ -93,7 +111,7 @@ function pollEngine(ctx, windows, storage) {
             // and it gets at most 5 s while leaving time for the receipt before the deadline.
             const phone = previewSize(job.phone?.size), left = job.deadlineAt - Date.now();
             if (phone && job.phone.output === phonePath(job.id) && left > 7000) {
-              const cut = AbortSignal.any([run, AbortSignal.timeout(Math.min(5000, left - 5000))]);
+              const cut = AbortSignal.any([run, clock.timeout(Math.min(5000, left - 5000))]);
               try { await writePng(storage, job.phone.output, await within(previewPng(png, phone), cut), { signal: cut, deadlineAt: job.deadlineAt - 4000, folder: 'cache/phone' }); }
               catch (err) { console.warn('Showcase phone preview:', err?.message); }
             }
@@ -102,10 +120,10 @@ function pollEngine(ctx, windows, storage) {
       } catch (err) {
         Object.assign(r, { ok: false, error: err?.en ?? 'The desktop could not export this page. Check the native blocks.' });
         if (STAGE_CODES.includes(err?.code) && isId(err.blockId)) Object.assign(r, { code: err.code, blockId: err.blockId });
-      } finally { stopBeat(); }
-      if (!controller.signal.aborted) await request('/finish', r, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
+      } finally { stopBeat(); trace.add('job:end', { ok: r.ok === true, error: r.error }); trace.flush(); }
+      if (!controller.signal.aborted) await request('/finish', r, AbortSignal.any([controller.signal, clock.timeout(4000)]));
     } catch { interval = Math.min(10_000, 1500 * 2 ** Math.min(++worker.idle, 3)); }
-    finally { if (!controller.signal.aborted) worker.timer = setTimeout(() => void tick(worker), interval); }
+    finally { if (!controller.signal.aborted) worker.timer = clock.setTimeout(() => void tick(worker), interval); }
   }
   return {
     // dataPath: ctx.storage.hostPath(''), the folder as this computer sees it; the engine takes jobs only from a
@@ -122,8 +140,8 @@ function pollEngine(ctx, windows, storage) {
       const worker = current;
       if (!worker) return Promise.resolve();
       current = undefined;
-      clearTimeout(worker.timer); worker.controller.abort(); worker.done?.();
-      return request('/release', { workerId: worker.workerId }, AbortSignal.timeout(4000)).catch(() => {});
+      clock.clearTimeout(worker.timer); worker.controller.abort(); worker.done?.();
+      return request('/release', { workerId: worker.workerId }, clock.timeout(4000)).catch(() => {});
     },
   };
 }
@@ -269,11 +287,13 @@ export function activate(ctx) {
   const storage = storageOf(ctx);
   registerCard(ctx, storage);
   registerVideoCard(ctx, storage);
-  const windows = createWindows(ctx);
+  // One worker-backed clock for this window's stage work: holds, deadlines, the engine poll (clock.mjs).
+  const clock = createClock();
+  const windows = createWindows(ctx, clock);
   // The copy that can open a stage takes render jobs in the background, with or without the Showcase view open.
   // The copy inside a stage (no ctx.stage there) never polls: it only presents pages for the director.
   const director = !!storage && typeof ctx.stage?.open === 'function' && typeof ctx.tangu?.request === 'function';
-  const poll = director ? pollEngine(ctx, windows, storage) : null;
+  const poll = director ? pollEngine(ctx, windows, storage, clock) : null;
   const subscribers = new Set(), views = new Set();
   let list = [], active = null, signature, refreshTimer, deckWatch, pendingRefresh = false, stopped = false, importNote = '';
 
@@ -480,5 +500,5 @@ export function activate(ctx) {
   // The library may be restored after start-up too: try the one-time copy until a library is open.
   importOld(); startWorker();
   const watch = storage ? setInterval(() => { importOld(); startWorker(); }, 3000) : undefined;
-  return () => { stopped = true; clearTimeout(refreshTimer); clearInterval(watch); watchDecks(); void poll?.stop(); vaultEvents?.(); };
+  return () => { stopped = true; clearTimeout(refreshTimer); clearInterval(watch); watchDecks(); void poll?.stop(); vaultEvents?.(); clock.close(); };
 }

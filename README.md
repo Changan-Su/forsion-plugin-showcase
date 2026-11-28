@@ -39,7 +39,9 @@
 `showcase_components` 查能力，`showcase_list_decks` 列稿件，`showcase_read_deck` 按 `id` 取稿与版本，`showcase_save_deck` 用 `deck` 和 `expectedRevision` 保存（新建传 `null`），`showcase_render_png` 用 `id`、`pageId` 及可选 `theme`、`locale` 导出。桌面必须有本地活动库；引擎不会用对话工作目录猜库位置。
 
 `node check.mjs` 运行回归。隔离 Tangu 台架见 [`tests/isolated-host.md`](tests/isolated-host.md)。
-连录视频（复现 11-28 第二条录像卡住）：`node tests/video-repeat-live.mjs --genesis <构建好的 Genesis worktree> --engine <dist/standalone/main.js> --out <新目录> [--takes 6] [--minimize] [--idle-minutes 4] [--interleave]`，须在 Electron 锁下跑。
+连录视频：`node tests/video-repeat-live.mjs --genesis <构建好的 Genesis worktree> --engine <dist/standalone/main.js> --out <新目录> [--takes 6] [--minimize | --hide] [--idle-minutes 6] [--interleave]`，须在 Electron 锁下跑。`--hide` 要求页面真报 `hidden`，否则判「不确定」退出 2：Playwright 启动的窗口最小化、`hide()`、被盖住都还报 `visible`，所以台架复现不了后台节流。
+
+后台计时（11-28 锁屏后第二条录像超时）：页面进后台后 Chromium 会拖慢页面自己的定时器，桌面这半边的等待、期限和心跳都走 [`src/ui/clock.mjs`](src/ui/clock.mjs) 的 Worker 时钟。仪器：`<Electron> tests/hidden-timers-probe` 量隐藏窗口里三种计时（`HIDDEN_WAIT_MS` 设隐藏多久）；真桌面里在开发者工具设 `localStorage['showcase.trace'] = '1'` 并重载，worker 把每次等待的实际耗时写进插件数据 `cache/trace.json`；`TANGU_LOCAL_TOKEN=… node tests/dev-hidden-run.mjs --port … --session … --data …` 等几分钟（期间锁屏）后让导演连录并打出计时。
 
 ### 真舞台验收（macOS，持锁运行）
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { tryShotSize, validateDeck } from '../src/shared/deck.mjs';
+import { shotShown, tryShotSize, validateDeck } from '../src/shared/deck.mjs';
 import { closeQuietly, createWindows, prepareWindows, previewPng, recordShot, shootWindow, stageWindow, trySteps, windowKey } from '../src/ui/window.mjs';
 import { heartbeat } from '../src/ui/heartbeat.mjs';
 import { windowCache } from '../src/ui/workspace.mjs';
@@ -344,8 +344,8 @@ test('result cards decode plugin-data results and, from older chats, vault resul
   assert.equal(decodeResult(armor({ ...legacy, workspaceKey: undefined })), null);
 });
 
-// 11-28 dev run: a second recording hung in the host's stop for minutes; the worker stayed in that job after its
-// deadline and took no other job.
+// 11-28 dev run: with the screen locked, a recording overran its deadline (the page's timers stalled) and the worker
+// stayed in that job after its deadline and took no other job.
 const shotPage = () => validateDeck({ version: 1, id: 'clip', title: 'Clip', data: {}, pages: [{ id: 'todo', kind: 'shot', theme: 'light', locale: 'en',
   stage: { fixture: 'workspace', plugins: [] }, setup: [], steps: [{ action: 'wait', ms: 100 }] }] }).pages[0];
 // A ref'd timer: AbortSignal.timeout() alone does not keep node's event loop alive when the stage call never settles.
@@ -354,6 +354,7 @@ const recordingStage = ({ stop }) => {
   const calls = [];
   const ctx = { stage: { open: async () => ({
     record: async () => { calls.push('record'); return { stop: () => { calls.push('stop'); return stop(); }, pause: async () => {}, resume: async () => {} }; },
+    click: async () => ({}), press: async () => ({}),
     close: () => { calls.push('close'); },
   }) } };
   return { ctx, calls };
@@ -423,4 +424,52 @@ test('the busy heartbeat re-arms after each reply and never uses a repeating tim
   armed[2].fn();
   await new Promise((r) => setImmediate(r));
   assert.equal(sends, 2, 'no beat after stop');
+});
+
+test('a recording times every hold on the windows clock, never on page timers (11-28: a hidden page stalled them)', async () => {
+  const slept = [];
+  const clock = {
+    kind: 'test', close() {},
+    setTimeout: (fn) => { queueMicrotask(fn); return 0; }, clearTimeout() {},
+    sleep: async (ms, signal) => { signal?.throwIfAborted(); if (ms > 0) slept.push(ms); },
+    timeout: () => new AbortController().signal,
+  };
+  const video = { bytes: new Uint8Array(100), mime: 'video/mp4', durationMs: 7000 };
+  const stage = recordingStage({ stop: async () => video });
+  const steps = [{ action: 'wait', ms: 1500 }, { action: 'click', target: 'Storyboard', hold: 2500 }, { action: 'press', key: 'Escape', hold: 1000 }, { action: 'wait', ms: 1000 }];
+  const shot = validateDeck({ version: 1, id: 'clip', title: 'Clip', data: {}, pages: [{ id: 'week', kind: 'shot', theme: 'light', locale: 'en',
+    stage: { fixture: 'workspace', plugins: [] }, setup: [], steps }] }).pages[0];
+  const started = Date.now();
+  const clip = await recordShot(stage.ctx, createWindows(stage.ctx, clock), shot, 'light', 'en', deadline(5000));
+  assert.equal(clip, video);
+  assert.ok(Date.now() - started < 1000, `the ${steps.length} holds (7 s) went to a page timer: ${Date.now() - started} ms`);
+  // The holds, the 1.2 s tail, then the bound on closing the stage.
+  assert.deepEqual(slept, [1500, shotShown(shot.steps[1]), shotShown(shot.steps[2]), 1000, 1200, 10_000]);
+});
+
+test('a stage action that never answers ends with the job; a try run aborted mid-wait does not read the stage', async () => {
+  const stuck = recordingStage({ stop: async () => ({}) });
+  stuck.ctx.stage.open = (open => async (...a) => ({ ...(await open(...a)), click: () => new Promise(() => {}) }))(stuck.ctx.stage.open);
+  const shot = validateDeck({ version: 1, id: 'clip', title: 'Clip', data: {}, pages: [{ id: 'stuck', kind: 'shot', theme: 'light', locale: 'en',
+    stage: { fixture: 'workspace', plugins: [] }, setup: [], steps: [{ action: 'click', target: 'Storyboard', hold: 500 }] }] }).pages[0];
+  let started = Date.now();
+  await assert.rejects(recordShot(stuck.ctx, createWindows(stuck.ctx), shot, 'light', 'en', deadline(300)));
+  assert.ok(Date.now() - started < 1500, `a hung click held the job for ${Date.now() - started} ms`);
+  assert.equal(stuck.calls.at(-1), 'close');
+  const reads = [];
+  const trying = { stage: { open: async () => ({ read: async () => { reads.push('read'); return { outline: '' }; }, capture: async () => ({}), close() {} }) } };
+  const waiting = validateDeck({ version: 1, id: 'clip', title: 'Clip', data: {}, pages: [{ id: 'wait', kind: 'shot', theme: 'light', locale: 'en',
+    stage: { fixture: 'workspace', plugins: [] }, setup: [], steps: [{ action: 'wait', ms: 5000 }] }] }).pages[0];
+  started = Date.now();
+  await assert.rejects(trySteps(trying, createWindows(trying), waiting, 'light', 'en', deadline(200)));
+  assert.ok(Date.now() - started < 1500);
+  assert.deepEqual(reads, [], 'cleanup starts at the deadline instead of reading the stage');
+});
+
+test('the close bound clears its timer once the close settles', async () => {
+  const signals = [];
+  const clock = { sleep: (ms, signal) => { signals.push(signal); return new Promise((resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true })); } };
+  await closeQuietly({ close: async () => {} }, 10_000, clock);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, true, 'a fast close cancels the 10 s bound');
 });

@@ -1,5 +1,6 @@
 import { FORMATS, pngSize, SHOT_WINDOW, shotHold, shotShown, STAGE_CODES } from '../shared/deck.mjs';
 import { issueText, PRESENT_COMMAND, readReport, toBase64 } from './present.mjs';
+import { pageClock } from './clock.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
 const canStage = ctx => typeof ctx.stage?.open === 'function';
@@ -90,7 +91,8 @@ export async function shootWindow(ctx, block, theme, locale, signal) {
 // Serialize explicit captures, including ones dispatched by an engine job. Web Locks
 // also coordinate separate app renderers where available. Never race open with abort:
 // a late open could otherwise leave a live stage with no owner to close it.
-export function createWindows(ctx) {
+// clock (clock.mjs) times step holds and bounded waits; the page's own timers stall while the window is hidden.
+export function createWindows(ctx, clock = pageClock) {
   let tail = Promise.resolve();
   function serial(run) {
     const task = tail.then(() => navigator.locks?.request ? navigator.locks.request('showcase-stage', run) : run());
@@ -121,7 +123,7 @@ export function createWindows(ctx) {
       return bytes;
     });
   }
-  return { get, serial };
+  return { get, serial, clock };
 }
 
 export async function prepareWindows(windows, page, theme, locale, cache, options) {
@@ -161,7 +163,7 @@ export async function presentPage(ctx, windows, { deck, page, theme, locale, sho
       const warnings = [...(report.warnings ?? []), ...(report.more ? [`more-layout-warnings:${report.more}`] : [])];
       result = { bytes: image.bytes, width: image.width, height: image.height, warnings };
     } catch (error) { failure = error; }
-    finally { if (stage) await closeQuietly(stage); }
+    finally { if (stage) await closeQuietly(stage, undefined, windows.clock); }
     if (failure) {
       if (failure.en) throw failure;
       const code = STAGE_CODES.includes(failure.code) ? failure.code : 'error';
@@ -172,15 +174,9 @@ export async function presentPage(ctx, windows, { deck, page, theme, locale, sho
   });
 }
 
-const pause = (ms, signal) => new Promise((resolve, reject) => {
-  signal?.throwIfAborted();
-  const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, ms);
-  const stop = () => { clearTimeout(timer); reject(signal.reason); };
-  signal?.addEventListener('abort', stop, { once: true });
-});
 // A stage call that ends with the job: the host's own limits are longer (a recording may take 90 s to stop), and a
-// worker still waiting on a job that already timed out takes no other job (11-28 dev run: a second recording hung for
-// three minutes and the next call failed). The stage itself is closed in each finally below.
+// worker still waiting on a job that already timed out takes no other job (11-28 dev run: a recording overran its
+// deadline and the next call failed). The stage itself is closed in each finally below.
 export const within = (promise, signal) => !signal ? promise : new Promise((resolve, reject) => {
   if (signal.aborted) { Promise.resolve(promise).catch(() => {}); reject(signal.reason); return; } // the call already started
   const stop = () => reject(signal.reason);
@@ -190,10 +186,12 @@ export const within = (promise, signal) => !signal ? promise : new Promise((reso
 // Closing is best effort and bounded: the host stops an idle stage itself, and opens the next one only after stopping
 // the previous one.
 const CLOSE_MS = 10_000;
-export const closeQuietly = (stage, ms = CLOSE_MS) => Promise.race([
-  Promise.resolve().then(() => stage.close()).catch(() => {}),
-  new Promise((resolve) => setTimeout(resolve, ms)),
-]);
+export const closeQuietly = (stage, ms = CLOSE_MS, clock = pageClock) => race(Promise.resolve().then(() => stage.close()).catch(() => {}), ms, clock);
+// Settles with `work` or after ms, whichever is first; the bound's timer is cleared either way.
+const race = (work, ms, clock) => {
+  const bound = new AbortController();
+  return Promise.race([work, clock.sleep(ms, bound.signal).catch(() => {})]).finally(() => bound.abort());
+};
 const openFor = (ctx, page, theme, locale) => {
   const { fixture, plugins, engine = 'none', clock } = page.stage;
   const [width, height] = page.window ?? SHOT_WINDOW;
@@ -201,17 +199,17 @@ const openFor = (ctx, page, theme, locale) => {
 };
 // Opening ends with the job too (the host may queue it behind a close that hangs); a stage that opens after that is
 // closed right away.
-const openWithin = (ctx, page, theme, locale, signal) => {
+const openWithin = (ctx, page, theme, locale, signal, clock) => {
   const opening = openFor(ctx, page, theme, locale);
   return within(opening, signal).catch((error) => {
-    if (signal?.aborted) opening.then((late) => closeQuietly(late), () => {});
+    if (signal?.aborted) opening.then((late) => closeQuietly(late, undefined, clock), () => {});
     throw error;
   });
 };
-async function act(stage, step, n, signal) {
+async function act(stage, step, n, signal, clock) {
   try {
-    if (step.action === 'wait') { await pause(step.ms, signal); return { did: `waited ${step.ms} ms`, target: '' }; }
-    return await actions[step.action](stage, step);
+    if (step.action === 'wait') { await clock.sleep(step.ms, signal); return { did: `waited ${step.ms} ms`, target: '' }; }
+    return await within(actions[step.action](stage, step), signal);
   } catch (error) {
     if (signal?.aborted) throw error;
     throw Object.assign(new Error(`Step ${n} (${step.action}) failed: ${String(error?.message ?? error).slice(0, 600)}`), { stageCode: error?.code });
@@ -227,13 +225,14 @@ function stageFailure(failure, what) {
 // Records a shot page: setup steps first, then the recorded steps with their holds. Nothing touches the user's window.
 export async function recordShot(ctx, windows, page, theme, locale, signal) {
   if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '录像');
+  const clock = windows.clock ?? pageClock;
   return windows.serial(async () => {
     let stage, rec, failure, result, stopping = false;
     try {
       signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
-      stage = await openWithin(ctx, page, theme, locale, signal);
+      stage = await openWithin(ctx, page, theme, locale, signal, clock);
       signal?.throwIfAborted();
-      for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal); }
+      for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal, clock); }
       rec = await within(stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' }), signal);
       // Hosts that can pause a recording (2026-11-26+) show each step for its hold and cut the rest of the stage's
       // settle time (about 1.5 s per action), so the clip moves at the pace of the What's new clips. Older hosts record
@@ -242,27 +241,27 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
       for (const [i, step] of page.steps.entries()) {
         signal?.throwIfAborted();
         if (!canCut || step.action === 'wait') {
-          await act(stage, step, i + 1, signal);
-          await pause(shotHold(step), signal);
+          await act(stage, step, i + 1, signal, clock);
+          await clock.sleep(shotHold(step), signal);
           continue;
         }
         if (step.cut === true) {
           await within(rec.pause(), signal);
-          await act(stage, step, i + 1, signal);
+          await act(stage, step, i + 1, signal, clock);
           await within(rec.resume(), signal);
-          await pause(shotHold(step), signal);
+          await clock.sleep(shotHold(step), signal);
           continue;
         }
         let acted = false;
-        const acting = act(stage, step, i + 1, signal);
+        const acting = act(stage, step, i + 1, signal, clock);
         acting.then(() => { acted = true; }, () => { acted = true; });
-        await pause(shotShown(step), signal);
+        await clock.sleep(shotShown(step), signal);
         if (acted) { await acting; continue; }
         await within(rec.pause(), signal);
         await acting; // a failure leaves the recording paused; the finally below stops it
         await within(rec.resume(), signal);
       }
-      await pause(1200, signal);
+      await clock.sleep(1200, signal);
       stopping = true; // a stop that outlives the job is not asked twice: closing the stage ends the recording
       const video = await within(rec.stop(), signal); rec = null;
       if (!video?.bytes?.length) throw new Error('The stage returned an empty recording.');
@@ -274,8 +273,8 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
     } catch (error) { failure = error; }
     finally {
       // Bounded: a stalled stop must not keep the stage (and the stage lock) for the host's 90-second timeout.
-      if (rec && !(stopping && signal?.aborted)) try { await Promise.race([rec.stop(), new Promise((r) => setTimeout(r, 5000))]); } catch { /* closing the stage ends it too */ }
-      if (stage) await closeQuietly(stage);
+      if (rec && !(stopping && signal?.aborted)) try { await race(rec.stop(), 5000, clock); } catch { /* closing the stage ends it too */ }
+      if (stage) await closeQuietly(stage, undefined, clock);
     }
     if (failure) throw stageFailure(failure, '录像');
     return result;
@@ -300,25 +299,26 @@ export async function previewPng(image, [width, height], env = globalThis) {
 // Runs steps without recording and reports what each did, the final outline and a screenshot (showcase_try_steps).
 export async function trySteps(ctx, windows, page, theme, locale, signal, previewSize) {
   if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '试走');
+  const clock = windows.clock ?? pageClock;
   return windows.serial(async () => {
     const steps = [];
     let stage, error, outline = '', image;
     try {
       signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
-      stage = await openWithin(ctx, page, theme, locale, signal);
+      stage = await openWithin(ctx, page, theme, locale, signal, clock);
       signal?.throwIfAborted();
       const all = [...(page.setup ?? []).map((s, i) => [s, `setup ${i + 1}`]), ...page.steps.map((s, i) => [s, i + 1])];
       for (const [k, [step, n]] of all.entries()) {
         signal?.throwIfAborted();
         try {
-          const done = await act(stage, step, n, signal);
+          const done = await act(stage, step, n, signal, clock);
           steps.push({ step: k + 1, did: String(done?.did ?? '').slice(0, 500), target: String(done?.target ?? '').slice(0, 500) });
-        } catch (e) { error = e.message; steps.push({ step: k + 1, error: String(e.message).slice(0, 2000) }); break; }
+        } catch (e) { if (signal?.aborted) throw e; error = e.message; steps.push({ step: k + 1, error: String(e.message).slice(0, 2000) }); break; }
       }
-      outline = String((await stage.read()).outline ?? '').slice(0, 12_000);
-      if (!error) { const raw = await stage.capture(); image = previewSize ? await previewPng(raw, previewSize) : raw; }
+      outline = String((await within(stage.read(), signal)).outline ?? '').slice(0, 12_000);
+      if (!error) { const raw = await within(stage.capture(), signal); image = previewSize ? await previewPng(raw, previewSize) : raw; }
     } catch (e) { if (signal?.aborted) throw e; error ??= stageFailure(e, '试走').en; }
-    finally { if (stage) await closeQuietly(stage); }
+    finally { if (stage) await closeQuietly(stage, undefined, clock); }
     return { ok: !error, steps, outline, image, error };
   });
 }
