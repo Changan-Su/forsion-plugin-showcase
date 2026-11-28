@@ -19,7 +19,9 @@ const noWorkspace = () => new ShowcaseError('workspace_unavailable',
 const outdated = () => new ShowcaseError('desktop_outdated',
   'The Showcase desktop helper in the Forsion window is older than its engine. This is not something to debug: tell the user in one sentence to reload the Forsion window once (View > Reload), then end your turn.', 503);
 const conflict = () => new ShowcaseError('workspace_conflict', 'More than one Showcase workspace is active. Keep only the intended workspace open and wait for the others to expire.', 409);
-const expired = () => new ShowcaseError('render_timeout', 'The desktop did not finish this PNG export before its deadline.', 410);
+const WORK = { png: 'PNG export', video: 'video recording', try: 'try run' };
+// Says which job ran out of time: a video or a try run used to be reported as a "PNG export" (11-28).
+const expired = (job) => new ShowcaseError('render_timeout', `The desktop did not finish this ${WORK[job?.kind] ?? 'export'} before its deadline.`, 410);
 const revoked = () => new ShowcaseError('invalid_lease', 'This render lease does not exist, has expired, or no longer belongs to this worker.', 410);
 const workerGone = () => new ShowcaseError('worker_released', 'The desktop closed or changed its Showcase workspace.', 410);
 const cancelled = () => new ShowcaseError('render_cancelled', 'This PNG export was cancelled.', 409);
@@ -104,7 +106,7 @@ export function createJobs({ dataDir, now = Date.now, workerTtlMs = WORKER_TTL_M
     const representative = workers.find(({ ws }) => ws.workStat) ?? workers[0];
     const conflicted = workers.some(({ ws }) => !sameWorkspace(representative.ws, ws));
     for (const job of state.jobs.values()) {
-      if (job.deadlineAt <= time) settle(state, job, expired());
+      if (job.deadlineAt <= time) settle(state, job, expired(job));
       else if (conflicted) settle(state, job, conflict());
       else if (job.owner) {
         const worker = state.workers.get(job.owner);
@@ -184,7 +186,7 @@ export function createJobs({ dataDir, now = Date.now, workerTtlMs = WORKER_TTL_M
         if (!isBoundWorkspace(job.ws, ws)) throw moved();
         ensureUnusedOutput(ws, job.filename, job.folder);
       } catch (error) { settle(state, job, error); throw error; }
-      if (job.deadlineAt <= now()) { settle(state, job, expired()); continue; }
+      if (job.deadlineAt <= now()) { settle(state, job, expired(job)); continue; }
       // Synchronous assignment: overlapping polls cannot both claim the same job.
       job.owner = id;
       job.lease = token();
@@ -198,7 +200,7 @@ export function createJobs({ dataDir, now = Date.now, workerTtlMs = WORKER_TTL_M
     job.deadlineAt = now() + budget;
     return new Promise((resolve, reject) => {
       Object.assign(job, { resolve, reject, signal });
-      job.timer = setTimeout(() => settle(state, job, expired()), budget);
+      job.timer = setTimeout(() => settle(state, job, expired(job)), budget);
       job.onAbort = () => settle(state, job, cancelled());
       state.jobs.set(job.id, job);
       signal?.addEventListener('abort', job.onAbort, { once: true });
@@ -327,12 +329,12 @@ export function createJobs({ dataDir, now = Date.now, workerTtlMs = WORKER_TTL_M
       if (job.kind === 'video') {
         if (body.durationMs === undefined) fail('invalid_finish', 'A video receipt needs its duration.');
         const video = verifyVideo(ws, job.filename);
-        if (job.deadlineAt <= now()) throw expired();
+        if (job.deadlineAt <= now()) throw expired(job);
         settle(state, job, null, { ok: true, store: 'plugin', path: job.output, file: outputFile(ws, job.output), width: job.width, height: job.height, durationMs: body.durationMs, ...video, warnings });
         return { ok: true };
       }
       const png = verifyPng(ws, job.filename, job.width, job.height);
-      if (job.deadlineAt <= now()) throw expired();
+      if (job.deadlineAt <= now()) throw expired(job);
       // The phone copy is a convenience: a desktop that did not write it (or wrote a bad one) still delivers the image.
       let phoneFile;
       try { verifyPng(ws, `${job.id}.png`, job.phone[0], job.phone[1], 'cache/phone'); phoneFile = outputFile(ws, job.phoneOutput); } catch { /* none */ }

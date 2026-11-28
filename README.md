@@ -39,6 +39,7 @@
 `showcase_components` 查能力，`showcase_list_decks` 列稿件，`showcase_read_deck` 按 `id` 取稿与版本，`showcase_save_deck` 用 `deck` 和 `expectedRevision` 保存（新建传 `null`），`showcase_render_png` 用 `id`、`pageId` 及可选 `theme`、`locale` 导出。桌面必须有本地活动库；引擎不会用对话工作目录猜库位置。
 
 `node check.mjs` 运行回归。隔离 Tangu 台架见 [`tests/isolated-host.md`](tests/isolated-host.md)。
+连录视频（复现 11-28 第二条录像卡住）：`node tests/video-repeat-live.mjs --genesis <构建好的 Genesis worktree> --engine <dist/standalone/main.js> --out <新目录> [--takes 6] [--minimize] [--idle-minutes 4] [--interleave]`，须在 Electron 锁下跑。
 
 ### 真舞台验收（macOS，持锁运行）
 

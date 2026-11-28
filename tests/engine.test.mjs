@@ -588,3 +588,24 @@ test('a claimed static job keeps its worker past the TTL; hold heartbeats renew 
   assert.equal(h.finish(next).status, 200);
   assert.equal((await queued).ok, true);
 });
+
+test('a timed-out video or try run says what timed out, not "PNG export" (11-28)', async (t) => {
+  let now = 1000;
+  const h = harness(t, { now: () => now });
+  await seed(h, shotDeck());
+  const video = h.run('render_video', { id: 'flow', pageId: 'todo' });
+  const videoJob = h.poll().payload.job;
+  now = videoJob.deadlineAt + 1;
+  h.poll({ hold: true });
+  const late = await video;
+  assert.equal(late.code, 'render_timeout');
+  assert.match(late.error, /video recording/u);
+  assert.doesNotMatch(late.error, /PNG/u);
+  const tried = h.run('try_steps', { stage: { fixture: 'workspace', plugins: [] }, steps: [{ action: 'space', id: 'calendar' }] });
+  const tryJob = h.poll().payload.job;
+  now = tryJob.deadlineAt + 1;
+  h.poll({ hold: true });
+  const lateTry = await tried;
+  assert.equal(lateTry.code, 'render_timeout');
+  assert.match(lateTry.error, /try run/u);
+});

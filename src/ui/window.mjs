@@ -161,7 +161,7 @@ export async function presentPage(ctx, windows, { deck, page, theme, locale, sho
       const warnings = [...(report.warnings ?? []), ...(report.more ? [`more-layout-warnings:${report.more}`] : [])];
       result = { bytes: image.bytes, width: image.width, height: image.height, warnings };
     } catch (error) { failure = error; }
-    finally { if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ } }
+    finally { if (stage) await closeQuietly(stage); }
     if (failure) {
       if (failure.en) throw failure;
       const code = STAGE_CODES.includes(failure.code) ? failure.code : 'error';
@@ -178,10 +178,35 @@ const pause = (ms, signal) => new Promise((resolve, reject) => {
   const stop = () => { clearTimeout(timer); reject(signal.reason); };
   signal?.addEventListener('abort', stop, { once: true });
 });
+// A stage call that ends with the job: the host's own limits are longer (a recording may take 90 s to stop), and a
+// worker still waiting on a job that already timed out takes no other job (11-28 dev run: a second recording hung for
+// three minutes and the next call failed). The stage itself is closed in each finally below.
+export const within = (promise, signal) => !signal ? promise : new Promise((resolve, reject) => {
+  if (signal.aborted) { Promise.resolve(promise).catch(() => {}); reject(signal.reason); return; } // the call already started
+  const stop = () => reject(signal.reason);
+  signal.addEventListener('abort', stop, { once: true });
+  Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+});
+// Closing is best effort and bounded: the host stops an idle stage itself, and opens the next one only after stopping
+// the previous one.
+const CLOSE_MS = 10_000;
+export const closeQuietly = (stage, ms = CLOSE_MS) => Promise.race([
+  Promise.resolve().then(() => stage.close()).catch(() => {}),
+  new Promise((resolve) => setTimeout(resolve, ms)),
+]);
 const openFor = (ctx, page, theme, locale) => {
   const { fixture, plugins, engine = 'none', clock } = page.stage;
   const [width, height] = page.window ?? SHOT_WINDOW;
   return ctx.stage.open({ fixture: `fixtures/${fixture}`, plugins, engine, ...(clock ? { clock } : {}), theme, locale, window: [width, height, 2] });
+};
+// Opening ends with the job too (the host may queue it behind a close that hangs); a stage that opens after that is
+// closed right away.
+const openWithin = (ctx, page, theme, locale, signal) => {
+  const opening = openFor(ctx, page, theme, locale);
+  return within(opening, signal).catch((error) => {
+    if (signal?.aborted) opening.then((late) => closeQuietly(late), () => {});
+    throw error;
+  });
 };
 async function act(stage, step, n, signal) {
   try {
@@ -203,13 +228,13 @@ function stageFailure(failure, what) {
 export async function recordShot(ctx, windows, page, theme, locale, signal) {
   if (!canStage(ctx)) throw stageFailure(new Error('This Forsion has no demo stage.'), '录像');
   return windows.serial(async () => {
-    let stage, rec, failure, result;
+    let stage, rec, failure, result, stopping = false;
     try {
       signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
-      stage = await openFor(ctx, page, theme, locale);
+      stage = await openWithin(ctx, page, theme, locale, signal);
       signal?.throwIfAborted();
       for (const [i, step] of (page.setup ?? []).entries()) { signal?.throwIfAborted(); await act(stage, step, `setup ${i + 1}`, signal); }
-      rec = await stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' });
+      rec = await within(stage.record({ fps: 30, cursor: page.cursor ?? true, format: 'mp4' }), signal);
       // Hosts that can pause a recording (2026-11-26+) show each step for its hold and cut the rest of the stage's
       // settle time (about 1.5 s per action), so the clip moves at the pace of the What's new clips. Older hosts record
       // everything: the hold then lingers after the settle, and a cut step is recorded like any other.
@@ -222,9 +247,9 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
           continue;
         }
         if (step.cut === true) {
-          await rec.pause();
+          await within(rec.pause(), signal);
           await act(stage, step, i + 1, signal);
-          await rec.resume();
+          await within(rec.resume(), signal);
           await pause(shotHold(step), signal);
           continue;
         }
@@ -233,12 +258,13 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
         acting.then(() => { acted = true; }, () => { acted = true; });
         await pause(shotShown(step), signal);
         if (acted) { await acting; continue; }
-        await rec.pause();
+        await within(rec.pause(), signal);
         await acting; // a failure leaves the recording paused; the finally below stops it
-        await rec.resume();
+        await within(rec.resume(), signal);
       }
       await pause(1200, signal);
-      const video = await rec.stop(); rec = null;
+      stopping = true; // a stop that outlives the job is not asked twice: closing the stage ends the recording
+      const video = await within(rec.stop(), signal); rec = null;
       if (!video?.bytes?.length) throw new Error('The stage returned an empty recording.');
       // Saved as .mp4: a host that can only encode WebM falls back to it, so refuse rather than mislabel the file.
       if (!/^video\/mp4\b/u.test(video.mime ?? '')) throw new Error(`This Forsion recorded ${video.mime || 'an unknown format'}, not MP4.`);
@@ -248,8 +274,8 @@ export async function recordShot(ctx, windows, page, theme, locale, signal) {
     } catch (error) { failure = error; }
     finally {
       // Bounded: a stalled stop must not keep the stage (and the stage lock) for the host's 90-second timeout.
-      if (rec) try { await Promise.race([rec.stop(), new Promise((r) => setTimeout(r, 5000))]); } catch { /* closing the stage ends it too */ }
-      if (stage) try { await stage.close(); } catch { /* the stage closes itself when idle */ }
+      if (rec && !(stopping && signal?.aborted)) try { await Promise.race([rec.stop(), new Promise((r) => setTimeout(r, 5000))]); } catch { /* closing the stage ends it too */ }
+      if (stage) await closeQuietly(stage);
     }
     if (failure) throw stageFailure(failure, '录像');
     return result;
@@ -279,7 +305,7 @@ export async function trySteps(ctx, windows, page, theme, locale, signal, previe
     let stage, error, outline = '', image;
     try {
       signal?.throwIfAborted(); // the job may have ended while waiting for the stage lock
-      stage = await openFor(ctx, page, theme, locale);
+      stage = await openWithin(ctx, page, theme, locale, signal);
       signal?.throwIfAborted();
       const all = [...(page.setup ?? []).map((s, i) => [s, `setup ${i + 1}`]), ...page.steps.map((s, i) => [s, i + 1])];
       for (const [k, [step, n]] of all.entries()) {
@@ -292,7 +318,7 @@ export async function trySteps(ctx, windows, page, theme, locale, signal, previe
       outline = String((await stage.read()).outline ?? '').slice(0, 12_000);
       if (!error) { const raw = await stage.capture(); image = previewSize ? await previewPng(raw, previewSize) : raw; }
     } catch (e) { if (signal?.aborted) throw e; error ??= stageFailure(e, '试走').en; }
-    finally { if (stage) try { await stage.close(); } catch { /* idle stop */ } }
+    finally { if (stage) await closeQuietly(stage); }
     return { ok: !error, steps, outline, image, error };
   });
 }

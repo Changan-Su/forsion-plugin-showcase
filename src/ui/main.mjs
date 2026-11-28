@@ -6,6 +6,7 @@ import {
   legacySame, legacySnapshot, listDecks, loadDeck, phonePath, saveToVault, tryPath, windowCache, writePng, writeVideo,
 } from './workspace.mjs';
 import { createWindows, prepareWindows, presentPage, previewPng, recordShot, trySteps } from './window.mjs';
+import { heartbeat } from './heartbeat.mjs';
 import { insideStage, present, PRESENT_COMMAND } from './present.mjs';
 
 const title = { zh: '演示工作室', en: 'Showcase' };
@@ -40,7 +41,6 @@ async function render(ctx, windows, options, storage, output, signal, deadlineAt
   return png;
 }
 
-const HEARTBEAT_MS = 5000;
 const within = (promise, signal) => new Promise((resolve, reject) => {
   if (signal.aborted) { reject(signal.reason); return; }
   const stop = () => reject(signal.reason);
@@ -63,9 +63,8 @@ function pollEngine(ctx, windows, storage) {
       const r = { workerId, id: job.id, lease: job.lease };
       // The engine drops a worker that has not polled for 30 s, and a page drawn in the stage takes about a minute. Keep
       // polling while the job runs; hold: true makes the engine renew the worker without handing it another job.
-      const beat = setInterval(() => {
-        if (!controller.signal.aborted) request('/poll', { dataPath, workerId, components: availableComponents(ctx), hold: true }, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)])).catch(() => {});
-      }, HEARTBEAT_MS);
+      const stopBeat = heartbeat(() => controller.signal.aborted ? undefined
+        : request('/poll', { dataPath, workerId, components: availableComponents(ctx), hold: true }, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)])));
       try {
         const signal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, job.deadlineAt - Date.now()))]);
         const sane = Number.isFinite(job.deadlineAt) && job.deadlineAt > Date.now() &&
@@ -103,7 +102,7 @@ function pollEngine(ctx, windows, storage) {
       } catch (err) {
         Object.assign(r, { ok: false, error: err?.en ?? 'The desktop could not export this page. Check the native blocks.' });
         if (STAGE_CODES.includes(err?.code) && isId(err.blockId)) Object.assign(r, { code: err.code, blockId: err.blockId });
-      } finally { clearInterval(beat); }
+      } finally { stopBeat(); }
       if (!controller.signal.aborted) await request('/finish', r, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
     } catch { interval = Math.min(10_000, 1500 * 2 ** Math.min(++worker.idle, 3)); }
     finally { if (!controller.signal.aborted) worker.timer = setTimeout(() => void tick(worker), interval); }

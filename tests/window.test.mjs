@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { tryShotSize, validateDeck } from '../src/shared/deck.mjs';
-import { createWindows, prepareWindows, previewPng, shootWindow, stageWindow, trySteps, windowKey } from '../src/ui/window.mjs';
+import { closeQuietly, createWindows, prepareWindows, previewPng, recordShot, shootWindow, stageWindow, trySteps, windowKey } from '../src/ui/window.mjs';
+import { heartbeat } from '../src/ui/heartbeat.mjs';
 import { windowCache } from '../src/ui/workspace.mjs';
 
 const block = { id: 'calendar', kind: 'window', box: [704, 216, 1152, 768], stage: {
@@ -341,4 +342,85 @@ test('result cards decode plugin-data results and, from older chats, vault resul
   const legacy = { ok: true, path: `Plugins/showcase/${path}`, file: `/vault/Plugins/showcase/${path}`, width: 3840, height: 2160, bytes: 4096, warnings: [], workspaceKey: 'b'.repeat(24) };
   assert.equal(decodeResult(armor(legacy))?.path, legacy.path);
   assert.equal(decodeResult(armor({ ...legacy, workspaceKey: undefined })), null);
+});
+
+// 11-28 dev run: a second recording hung in the host's stop for minutes; the worker stayed in that job after its
+// deadline and took no other job.
+const shotPage = () => validateDeck({ version: 1, id: 'clip', title: 'Clip', data: {}, pages: [{ id: 'todo', kind: 'shot', theme: 'light', locale: 'en',
+  stage: { fixture: 'workspace', plugins: [] }, setup: [], steps: [{ action: 'wait', ms: 100 }] }] }).pages[0];
+// A ref'd timer: AbortSignal.timeout() alone does not keep node's event loop alive when the stage call never settles.
+const deadline = (ms) => { const ac = new AbortController(); setTimeout(() => ac.abort(new DOMException('deadline', 'TimeoutError')), ms); return ac.signal; };
+const recordingStage = ({ stop }) => {
+  const calls = [];
+  const ctx = { stage: { open: async () => ({
+    record: async () => { calls.push('record'); return { stop: () => { calls.push('stop'); return stop(); }, pause: async () => {}, resume: async () => {} }; },
+    close: () => { calls.push('close'); },
+  }) } };
+  return { ctx, calls };
+};
+
+test('a recording whose stop never answers ends with the job, closes the stage and frees the stage lock', async () => {
+  const hung = recordingStage({ stop: () => new Promise(() => {}) });
+  const windows = createWindows(hung.ctx);
+  const started = Date.now();
+  // The job deadline falls while the stop hangs (0.1 s step + 1.2 s tail, then stop).
+  await assert.rejects(recordShot(hung.ctx, windows, shotPage(), 'light', 'en', deadline(2000)));
+  assert.ok(Date.now() - started < 3500, `ended ${Date.now() - started} ms after start, not at the job deadline`);
+  assert.deepEqual(hung.calls, ['record', 'stop', 'close'], 'the stop is not asked twice; the stage is closed');
+  // The next job gets the stage lock and records.
+  const video = { bytes: new Uint8Array(100), mime: 'video/mp4', durationMs: 1000 };
+  const ok = recordingStage({ stop: async () => video });
+  const clip = await recordShot(ok.ctx, windows, shotPage(), 'light', 'en', deadline(5000));
+  assert.equal(clip, video);
+});
+
+test('a stop that fails before the deadline is asked once more in cleanup; an open past the deadline is closed when it arrives', async () => {
+  let stops = 0;
+  const failing = recordingStage({ stop: () => (++stops === 1 ? Promise.reject(new Error('busy')) : Promise.resolve({})) });
+  await assert.rejects(recordShot(failing.ctx, createWindows(failing.ctx), shotPage(), 'light', 'en', deadline(5000)));
+  assert.deepEqual(failing.calls, ['record', 'stop', 'stop', 'close']);
+  // The host queued the open behind a close that hangs: the job ends at its deadline, and the stage that opens later
+  // is closed right away.
+  let open, closed = 0;
+  const queued = { stage: { open: () => new Promise((r) => { open = r; }) } };
+  const started = Date.now();
+  await assert.rejects(recordShot(queued, createWindows(queued), shotPage(), 'light', 'en', deadline(200)));
+  assert.ok(Date.now() - started < 1500, 'the job ended at its deadline while the open was queued');
+  open({ close: () => { closed++; } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(closed, 1, 'the late stage is closed');
+});
+
+test('closing a stage is bounded: a close that never answers does not hold the caller', async () => {
+  const started = Date.now();
+  await closeQuietly({ close: () => new Promise(() => {}) }, 50);
+  assert.ok(Date.now() - started < 1000);
+  await closeQuietly({ close: () => { throw new Error('already closed'); } }, 50);
+});
+
+test('the busy heartbeat re-arms after each reply and never uses a repeating timer', async () => {
+  const armed = [];
+  const timers = { setTimeout: (fn, ms) => { armed.push({ fn, ms }); return armed.length; }, clearTimeout: () => {} };
+  let sends = 0, release;
+  let clock = 0;
+  const stop = heartbeat(() => { sends++; return new Promise((r) => { release = r; }); }, 5000, timers, () => clock);
+  assert.equal(armed.length, 1);
+  armed[0].fn();
+  await Promise.resolve();
+  assert.equal(sends, 1);
+  assert.equal(armed.length, 1, 'no new timer while the beat is in flight');
+  clock += 4000; // the reply took 4 s: the next beat is 1 s away, 5 s after the last send
+  release();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(armed.length, 2, 're-armed after the reply');
+  assert.equal(armed[1].ms, 1000);
+  armed[1].fn();
+  await Promise.resolve();
+  release(Promise.reject(new Error('engine busy')));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(armed.length, 3, 'a failed beat re-arms too');
+  stop();
+  armed[2].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sends, 2, 'no beat after stop');
 });
